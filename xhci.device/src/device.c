@@ -106,6 +106,11 @@ static const APTR funcTable[] = {
 s32 xhci_open_pcie_library(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
+    /* Opened once per device open count: xhci_close_libraries() closes it once,
+     * when the last unit closes. */
+    if (base->pcieBase != NULL)
+        return 0;
+
     /* v2: the typed multi-vector interrupt API (AllocIntVectors, LVO -342…) is
      * only present in bcmpcie.library 2.0.  Requesting v2 makes the open fail
      * cleanly against an older 1.x library rather than crashing on a call that
@@ -193,6 +198,55 @@ static void xhci_reset_prepare(APTR user)
     }
 }
 
+/*
+ * xhci_reset_defer - reset_guard defer callback: Ctrl-Amiga-Amiga.
+ *
+ * Interrupt context, called from the keyboard reset handler.  A unit whose
+ * task runs keeps its controller going: filesystems on USB drives still have
+ * to write their pending data, from their own tasks, after their own handlers
+ * ran.  Its unit task sees resetWarned on the next tick and halts the
+ * controller once bulk traffic stops (xhci_reset_warn_tick).  A controller
+ * with no task to drain it is halted here, as the inline path would; with no
+ * unit left to wait for, the reset is reported done at once.
+ */
+static void xhci_reset_defer(APTR user)
+{
+    struct XHCIDevice *base = user;
+    UWORD draining = 0;
+
+    for (struct MinNode *node = base->units.mlh_Head; node->mln_Succ != NULL; node = node->mln_Succ)
+    {
+        struct XHCIUnit *unit = (struct XHCIUnit *)node;
+
+        if (!unit->xhci_ctrl)
+            continue;
+        if (unit->task)
+            draining++;
+        else
+            xhci_reset_quiesce(unit->xhci_ctrl);
+    }
+    base->resetPendingUnits = draining;
+    base->resetWarned = 1;
+
+    if (draining == 0)
+        reset_guard_done(&base->resetGuard);
+}
+
+/* One unit has halted its controller after the warning; the last one tells
+ * keyboard.device we are done. */
+void xhci_device_reset_unit_done(struct XHCIDevice *base)
+{
+    struct ExecBase *SysBase = base->sysBase;
+    BOOL last;
+
+    Forbid();
+    last = base->resetPendingUnits > 0 && --base->resetPendingUnits == 0;
+    Permit();
+
+    if (last)
+        reset_guard_done(&base->resetGuard);
+}
+
 APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), struct ExecBase *SysBase asm("a6"))
 {
     KprintfT("[xhci] %s: Initializing device\n", __func__);
@@ -213,15 +267,23 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
     base->gic400Base = NULL;
     base->pcieBase = NULL;
 
-    if (!reset_guard_install(&base->resetGuard, SysBase, xhci_reset_prepare, base,
-                             (CONST_STRPTR)"xhci.device"))
+    base->resetWarned = 0;
+    base->resetPendingUnits = 0;
+    InitSemaphore(&base->openLock);
+    if (reset_guard_install(&base->resetGuard, SysBase, xhci_reset_prepare, base,
+                            (CONST_STRPTR)"xhci.device"))
+        reset_guard_set_defer(&base->resetGuard, xhci_reset_defer);
+    else
         Kprintf("[xhci] %s: reset guard install failed\n", __func__);
 
     return base;
 }
 
-void openLib(struct IORequest *io asm("a1"), LONG unitNumber asm("d0"),
-             ULONG flags asm("d1") __attribute__((unused)), struct XHCIDevice *base asm("a6"))
+/*
+ * open_device - OpenDevice()'s work, under openLock (openLib()).
+ */
+static void open_device(struct IORequest *io, LONG unitNumber, ULONG flags __attribute__((unused)),
+                        struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
     BOOL firstOpen = FALSE;
@@ -233,6 +295,8 @@ void openLib(struct IORequest *io asm("a1"), LONG unitNumber asm("d0"),
     {
         Kprintf("[xhci] %s: Invalid request length %lu\n", __func__, (ULONG)io->io_Message.mn_Length);
         io->io_Error = IOERR_OPENFAIL;
+        io->io_Device = NULL; /* a CloseDevice() after the failed open must not reach closeLib */
+        io->io_Unit = NULL;
         return;
     }
 
@@ -256,6 +320,8 @@ void openLib(struct IORequest *io asm("a1"), LONG unitNumber asm("d0"),
         {
             Kprintf("[xhci]%s: Failed to allocate unit\n", __func__);
             io->io_Error = IOERR_OPENFAIL;
+            io->io_Device = NULL; /* a CloseDevice() after the failed open must not reach closeLib */
+            io->io_Unit = NULL;
             return;
         }
         unit->sysBase = base->sysBase;
@@ -268,6 +334,8 @@ void openLib(struct IORequest *io asm("a1"), LONG unitNumber asm("d0"),
     {
         KprintfT("[xhci] %s: Unit is already open, we only support exclusive access\n", __func__);
         io->io_Error = IOERR_UNITBUSY;
+        io->io_Device = NULL; /* a CloseDevice() after the failed open must not reach closeLib */
+        io->io_Unit = NULL;
         return;
     }
 
@@ -296,6 +364,8 @@ err_close_libs:
         xhci_close_libraries(base);
 err_free_unit:
     io->io_Error = IOERR_OPENFAIL;
+    io->io_Device = NULL; /* a CloseDevice() after the failed open must not reach closeLib */
+    io->io_Unit = NULL;
     /* closeLib frees a unit on its last close, so a unit that failed to open
      * here can only be the one created above. */
     if (createdUnit)
@@ -305,7 +375,24 @@ err_free_unit:
     }
 }
 
-ULONG closeLib(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"))
+/*
+ * openLib - OpenDevice().  Exec calls it under Forbid(), which the open's
+ * waits break: openLock keeps a close, or another open, from running in
+ * between, and an expunge out (expungeLib()).
+ */
+void openLib(struct IORequest *io asm("a1"), LONG unitNumber asm("d0"),
+             ULONG flags asm("d1"), struct XHCIDevice *base asm("a6"))
+{
+    struct ExecBase *SysBase = base->sysBase;
+    ObtainSemaphore(&base->openLock);
+    open_device(io, unitNumber, flags, base);
+    ReleaseSemaphore(&base->openLock);
+}
+
+/*
+ * close_device - CloseDevice()'s work, under openLock (closeLib()).
+ */
+static void close_device(struct IORequest *io, struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
     struct XHCIUnit *unit = (struct XHCIUnit *)io->io_Unit;
@@ -322,14 +409,23 @@ ULONG closeLib(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6")
     base->device.dd_Library.lib_OpenCnt--;
 
     if (base->device.dd_Library.lib_OpenCnt == 0)
-    {
         xhci_close_libraries(base);
-        if (base->device.dd_Library.lib_Flags & LIBF_DELEXP)
-        {
-            return expungeLib(base);
-        }
-    }
+}
 
+/*
+ * closeLib - CloseDevice(), under openLock like openLib(); an expunge asked
+ * for meanwhile runs once the lock is free again.
+ *
+ * Return: expungeLib()'s segment list when the close expunged, else 0.
+ */
+ULONG closeLib(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"))
+{
+    struct ExecBase *SysBase = base->sysBase;
+    ObtainSemaphore(&base->openLock);
+    close_device(io, base);
+    ReleaseSemaphore(&base->openLock);
+    if (base->device.dd_Library.lib_OpenCnt == 0 && (base->device.dd_Library.lib_Flags & LIBF_DELEXP))
+        return expungeLib(base);
     return 0;
 }
 
@@ -337,7 +433,8 @@ ULONG expungeLib(struct XHCIDevice *base asm("a6"))
 {
     struct ExecBase *SysBase = base->sysBase;
     KprintfT("[xhci] %s: Expunging device\n", __func__);
-    if (base->device.dd_Library.lib_OpenCnt > 0)
+    /* An open or close still under way holds openLock across its waits */
+    if (base->device.dd_Library.lib_OpenCnt > 0 || !AttemptSemaphore(&base->openLock))
     {
         KprintfT("[xhci] %s: Device is still open, cannot expunge\n", __func__);
         base->device.dd_Library.lib_Flags |= LIBF_DELEXP;
@@ -350,10 +447,13 @@ ULONG expungeLib(struct XHCIDevice *base asm("a6"))
         if (!reset_guard_remove(&base->resetGuard))
         {
             KprintfT("[xhci] %s: reset guard not removable, staying resident\n", __func__);
+            ReleaseSemaphore(&base->openLock);
             return 0;
         }
 
         ULONG segList = base->segList;
+        /* Nobody waits for it: no open or close runs, and under Forbid() none starts */
+        ReleaseSemaphore(&base->openLock);
 
         /* Remove yourself from list of devices */
         Forbid();

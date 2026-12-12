@@ -32,12 +32,24 @@
 #define STACK_SIZE 65535
 #define UNIT_TASK_PRIORITY 30
 #define UNIT_TASK_POLL_DELAY_MS 100
+
+/* Ctrl-Amiga-Amiga (deferred reset_guard path, xhci_reset_warn_tick): after the
+ * warning, filesystems on USB drives still flush through us; a controller is
+ * halted once no bulk transfer has started or finished for this long, or this
+ * long after the warning at the latest.  The keyboard resets the machine 10 s
+ * after the warning whatever happens. */
+#define XHCI_RESET_IDLE_MS 500
+#define XHCI_RESET_DEADLINE_MS 7000
 /* Command ring timeout: 5 seconds */
 #define CMD_TIMEOUT_MS 5000
+/* After a Command Abort the xHC reports the ring stopped; a controller that
+ * has not within this long is taken as stopped anyway, so the aborted command
+ * and those queued behind it are not left unanswered (Linux waits 2 s too). */
+#define CMD_ABORT_TIMEOUT_MS 2000
 
 /* Target RT ISO IN scheduling horizon in ms */
 #define RT_ISO_IN_TARGET_FRAMES 16
-#define XHCI_INITIAL_SEGMENTS_PER_RING 1
+#define XHCI_INITIAL_SEGMENTS_PER_RING 2
 #define XHCI_SEGMENTS_PER_RING 4
 #define XHCI_MAX_SEGMENTS_PER_RING 64 // Hard ceiling for dynamic transfer ring growth
 
