@@ -39,6 +39,13 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 								  struct xhci_hcor **hcor)
 {
 	struct ExecBase *SysBase = unit->sysBase;
+	/* its interrupt goes through gic400.library */
+	if (unit->device->gic400Base == NULL)
+	{
+		Kprintf("[bcm-xhci] %s: no gic400.library\n", __func__);
+		return -1;
+	}
+
 	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
 	if (DeviceTreeBase == NULL)
 	{
@@ -161,7 +168,7 @@ static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ct
 /*
  * Map BAR, get register pointers and enable bus mastering
  */
-static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
+static s32 pcie_xhci_init(struct Library *pcielibBase, struct Device *timerBase, struct pci_dev *pd,
 						  struct xhci_hccr **hccr, struct xhci_hcor **hcor)
 {
 	*hccr = (struct xhci_hccr *)pd->base_address[0];
@@ -181,7 +188,7 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	 * library for its decoded extent instead of treating that mask as bytes. */
 	if (GetBoardAttrsA(pd, tags) != 1)
 		return -EINVAL;
-	s32 result = xhci_bios_handoff((volatile u8 *)*hccr, size);
+	s32 result = xhci_bios_handoff((volatile u8 *)*hccr, size, timerBase);
 	if (result)
 	{
 		Kprintf("[xhci] %s: firmware handoff failed: %ld\n", __func__, result);
@@ -242,7 +249,7 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 		return UHIOERR_BADPARAMS;
 	}
 
-	s32 result = pcie_xhci_init(pcielibBase, pd, ret_hccr, ret_hcor);
+	s32 result = pcie_xhci_init(pcielibBase, device->timerBase, pd, ret_hccr, ret_hcor);
 	if (result != 0)
 	{
 		Kprintf("[xhci] %s: Failed to initialize XHCI PCI device: %ld\n", __func__, result);
@@ -267,6 +274,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 
 	xhci_ctrl->sysBase = unit->sysBase;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
+	xhci_ctrl->timerBase = unit->device->timerBase;
 	xhci_ctrl->pci_dev = pci_dev;
 	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
 

@@ -27,7 +27,7 @@
 #include <errors.h>
 #include <memory.h>
 #include <bits.h>
-#include <timing.h>
+#include <xhci/xhci-clock.h>
 #include <minlist.h>
 
 #include <config.h>
@@ -276,24 +276,33 @@ static void xhci_cleanup(struct xhci_ctrl *ctrl)
 	dma_free(ctrl->dmaPool, ctrl->dcbaa);
 }
 
-/* Register handshake over mmio_poll_timeout: 0 on match, -ENODEV when the
+/* Register handshake, mmio_poll_timeout() on the driver's own clock: 0 on match, -ENODEV when the
  * device reads as gone, -ETIMEDOUT otherwise. */
-static s32 handshake(volatile u32 *ptr, u32 mask, u32 done, u32 usec)
+static s32 handshake(struct xhci_ctrl *ctrl, volatile u32 *ptr, u32 mask, u32 done, u32 usec)
 {
-	u32 result = mmio_poll_timeout(ptr, mask, done, usec);
-	if ((result & mask) == done)
-		return 0;
-	return (result == 0xffffffffU) ? -ENODEV : -ETIMEDOUT;
+	u32 deadline = xhci_clock_us(ctrl->timerBase) + usec;
+
+	for (;;)
+	{
+		u32 result = mmio_read32(ptr);
+		if ((result & mask) == done)
+			return 0;
+		if (result == 0xffffffffU)
+			return -ENODEV;
+		if (time_deadline_passed(xhci_clock_us(ctrl->timerBase), deadline))
+			return -ETIMEDOUT;
+	}
 }
 
 /**
  * Set the run bit and wait for the host to be running.
  *
- * @param hcor	pointer to host controller operation registers
+ * @param ctrl	the controller, with hcor set
  * Return: status of the Handshake
  */
-static s32 xhci_start(struct xhci_hcor *hcor)
+static s32 xhci_start(struct xhci_ctrl *ctrl)
 {
+	struct xhci_hcor *hcor = ctrl->hcor;
 	Kprintf("Starting the controller\n");
 	u32 temp = mmio_read32(&hcor->or_usbcmd);
 	temp |= (CMD_RUN);
@@ -303,7 +312,7 @@ static s32 xhci_start(struct xhci_hcor *hcor)
 	 * Wait for the HCHalted Status bit to be 0 to indicate the host is
 	 * running.
 	 */
-	s32 ret = handshake(&hcor->or_usbsts, STS_HALT, 0, XHCI_MAX_HALT_USEC);
+	s32 ret = handshake(ctrl, &hcor->or_usbsts, STS_HALT, 0, XHCI_MAX_HALT_USEC);
 	if (ret)
 		Kprintf("Host took too long to start, waited %lu microseconds.\n", XHCI_MAX_HALT_USEC);
 	return ret;
@@ -313,11 +322,12 @@ static s32 xhci_start(struct xhci_hcor *hcor)
  * Halt the XHCI Controller: clear Run/Stop and wait for HCHalted.  A halted
  * HC processes no TRBs and writes no events or MSIs — all DMA stops.
  *
- * @param hcor	pointer to host controller operation registers
+ * @param ctrl	the controller, with hcor set
  * Return: 0 when halted, < 0 on handshake timeout
  */
-static s32 xhci_halt(struct xhci_hcor *hcor)
+static s32 xhci_halt(struct xhci_ctrl *ctrl)
 {
+	struct xhci_hcor *hcor = ctrl->hcor;
 	KprintfT("// Halt the HC: %lx\n", hcor);
 	u32 state = mmio_read32(&hcor->or_usbsts) & STS_HALT;
 	if (!state)
@@ -327,7 +337,7 @@ static s32 xhci_halt(struct xhci_hcor *hcor)
 		mmio_write32(cmd, &hcor->or_usbcmd);
 	}
 
-	return handshake(&hcor->or_usbsts, STS_HALT, STS_HALT, XHCI_MAX_HALT_USEC);
+	return handshake(ctrl, &hcor->or_usbsts, STS_HALT, STS_HALT, XHCI_MAX_HALT_USEC);
 }
 
 /*
@@ -338,21 +348,22 @@ static s32 xhci_halt(struct xhci_hcor *hcor)
  */
 void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
 {
-	if (xhci_halt(ctrl->hcor) != 0)
+	if (xhci_halt(ctrl) != 0)
 		Kprintf("xhci: HC did not halt for reset quiesce\n");
 }
 
 /**
  * Resets the XHCI Controller
  *
- * @param hcor	pointer to host controller operation registers
+ * @param ctrl	the controller, with hcor set
  * Return: -EBUSY if XHCI Controller is not halted else status of handshake
  */
-static s32 xhci_reset(struct xhci_hcor *hcor)
+static s32 xhci_reset(struct xhci_ctrl *ctrl)
 {
+	struct xhci_hcor *hcor = ctrl->hcor;
 	u32 cmd;
 
-	s32 ret = xhci_halt(hcor);
+	s32 ret = xhci_halt(ctrl);
 	if (ret)
 	{
 		Kprintf("Host not halted after %lu microseconds.\n", XHCI_MAX_HALT_USEC);
@@ -364,7 +375,7 @@ static s32 xhci_reset(struct xhci_hcor *hcor)
 	cmd |= CMD_RESET_USB;
 	mmio_write32(cmd, &hcor->or_usbcmd);
 
-	ret = handshake(&hcor->or_usbcmd, CMD_RESET_USB, 0, XHCI_MAX_RESET_USEC);
+	ret = handshake(ctrl, &hcor->or_usbcmd, CMD_RESET_USB, 0, XHCI_MAX_RESET_USEC);
 	if (ret)
 		return ret;
 
@@ -372,7 +383,7 @@ static s32 xhci_reset(struct xhci_hcor *hcor)
 	 * xHCI cannot write to any doorbells or operational registers other
 	 * than status until the "Controller Not Ready" flag is cleared.
 	 */
-	return handshake(&hcor->or_usbsts, STS_CNR, 0, XHCI_MAX_RESET_USEC);
+	return handshake(ctrl, &hcor->or_usbsts, STS_CNR, 0, XHCI_MAX_RESET_USEC);
 }
 
 /**
@@ -544,9 +555,9 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	if (!ctrl->root_hub)
 		return -ENOMEM;
 
-	if (xhci_start(hcor))
+	if (xhci_start(ctrl))
 	{
-		xhci_reset(hcor);
+		xhci_reset(ctrl);
 		return -ENODEV;
 	}
 
@@ -583,7 +594,7 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 
 static void xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
 {
-	xhci_reset(ctrl->hcor);
+	xhci_reset(ctrl);
 
 	KprintfT("// Disabling event ring interrupts\n");
 	u32 temp = mmio_read32(&ctrl->hcor->or_usbsts);
@@ -629,12 +640,14 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 	KprintfT("ctrl=%lx, hccr=%lx, hcor=%lx\n", ctrl, hccr, hcor);
 
 	InitSemaphore(&ctrl->xfer_lock);
+	ctrl->hccr = hccr;
+	ctrl->hcor = hcor; /* xhci_reset() goes by it */
 
 	/* ctrl arrives MEMF_CLEAR, so the slot arrays start zeroed. */
 	ctrl->perf = (struct perf){"xhci", xhci_perf_names, ctrl->perfSlots, XP_SLOT_COUNT};
 	lock_prof_init(&ctrl->lockProf, "xhci");
 
-	s32 ret = xhci_reset(hcor);
+	s32 ret = xhci_reset(ctrl);
 	if (ret)
 		goto err;
 
@@ -669,8 +682,6 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	_NewMinList(&ctrl->pending_commands);
 
-	ctrl->hccr = hccr;
-	ctrl->hcor = hcor;
 	/* Cached once: the context accessors consult this on every slot/ep access */
 	ctrl->ctx_size = (u16)CTX_SIZE(mmio_read32(&hccr->cr_hccparams1));
 	ret = xhci_lowlevel_init(ctrl);

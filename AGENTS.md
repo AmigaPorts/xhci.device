@@ -14,7 +14,7 @@ cd ../..    # emu68-driver-stack root
 
 - The prefix must already carry `emu68-common` and `emu68-pcie-library`; gic400
   headers arrive transitively via `Emu68PCIe::pcie_headers`, and
-  `gic400.library` must be present at runtime.
+  `gic400.library` must be present at runtime on a Raspberry Pi (elsewhere: `xhci-clock.h`).
 - Debug backend: `EMU68_CONFIGURE_ARGS="-DEMU68_DEBUG_BACKEND=serial"` (`pistorm`
   default | `serial` | `off`), chosen stack-wide via `emu68-common`. `serial`
   links `debug.lib` and is not ROM-able.

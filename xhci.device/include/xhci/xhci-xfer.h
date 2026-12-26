@@ -65,7 +65,7 @@ struct xhci_xfer
     u8   endpoint;              /* endpoint number 0..15 */
     u8   flags;                 /* XHCI_XF_* */
     u16  stream_id;             /* SS bulk stream ring; 0 = default ring */
-    u32  deadline_us;           /* NAK timeout, as a get_time() deadline (valid when XHCI_XF_TIMEOUT) */
+    u32  deadline_us;           /* NAK timeout, as a xhci_clock_us() deadline (valid when XHCI_XF_TIMEOUT) */
     APTR data;                  /* transfer buffer */
     u32  data_length;
     struct UhcdSetupData setup; /* control setup packet */
@@ -96,24 +96,25 @@ static inline void xhci_xfer_reply(struct xhci_xfer *xf) { xf->complete(xf); }
 /**
  * xhci_xfer_set_timeout - start a transfer's NAK timeout
  * @xf: the transfer, as the driver accepts it
+ * @now: xhci_clock_us() at that moment
  * @timeout_ms: the timeout; 0 = none
  *
  * The timeout counts from acceptance, wherever the transfer waits from then
  * on: on a ring, or on the endpoint's pending queue behind a full ring, a
  * recovery or a port suspend.
  */
-static inline void xhci_xfer_set_timeout(struct xhci_xfer *xf, u32 timeout_ms)
+static inline void xhci_xfer_set_timeout(struct xhci_xfer *xf, u32 now, u32 timeout_ms)
 {
     if (!timeout_ms)
         return;
-    xf->deadline_us = get_time() + timeout_ms * 1000UL;
+    xf->deadline_us = now + timeout_ms * 1000UL;
     xf->flags |= XHCI_XF_TIMEOUT;
 }
 
 /**
  * xhci_xfer_expired - has a transfer's NAK timeout run out
  * @xf: the transfer
- * @now: get_time() of the caller's scan
+ * @now: xhci_clock_us() of the caller's scan
  *
  * Return: TRUE if the transfer has a timeout and it has passed.
  */

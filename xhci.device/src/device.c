@@ -150,6 +150,12 @@ static void xhci_close_libraries(struct XHCIDevice *base)
         base->gic400Base = NULL;
     }
 
+    if (base->timerBase != NULL)
+    {
+        base->timerBase = NULL;
+        CloseDevice((struct IORequest *)&base->timerReq);
+    }
+
     if (base->utilityBase != NULL)
     {
         CloseLibrary(base->utilityBase);
@@ -160,7 +166,7 @@ static void xhci_close_libraries(struct XHCIDevice *base)
 static s32 xhci_open_libraries(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
-    if (base->utilityBase != NULL && base->gic400Base != NULL)
+    if (base->utilityBase != NULL && (base->gic400Base != NULL || base->timerBase != NULL))
         return 0;
 
     xhci_close_libraries(base);
@@ -175,9 +181,19 @@ static s32 xhci_open_libraries(struct XHCIDevice *base)
     base->gic400Base = OpenLibrary((CONST_STRPTR) "gic400.library", 0);
     if (base->gic400Base == NULL)
     {
-        Kprintf("[xhci] %s: Failed to open gic400.library\n", __func__);
-        xhci_close_libraries(base);
-        return -1;
+        /* Not a Raspberry Pi: no onboard port, and no system timer either. PCI
+         * controllers get their interrupts from the PCI library alone. The
+         * request is never sent, so it needs no reply port. */
+        memset(&base->timerReq, 0, sizeof(base->timerReq));
+        base->timerReq.tr_node.io_Message.mn_Length = sizeof(base->timerReq);
+        if (OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_VBLANK, (struct IORequest *)&base->timerReq, 0) != 0)
+        {
+            Kprintf("[xhci] %s: Failed to open gic400.library and timer.device\n", __func__);
+            xhci_close_libraries(base);
+            return -1;
+        }
+        base->timerBase = base->timerReq.tr_node.io_Device;
+        Kprintf("[xhci] %s: no gic400.library; PCI controllers only, on timer.device's clock\n", __func__);
     }
 
     return 0;
@@ -265,6 +281,7 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
     _NewMinList(&base->units);
     base->utilityBase = NULL;
     base->gic400Base = NULL;
+    base->timerBase = NULL;
     base->pcieBase = NULL;
 
     base->resetWarned = 0;

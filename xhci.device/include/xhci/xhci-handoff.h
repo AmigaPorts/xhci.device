@@ -4,7 +4,10 @@
 
 #include <types.h>
 
-/* PCI BAR mapping and extent come from the public PCI library. */
-s32 xhci_bios_handoff(volatile u8 *base, u32 size);
+struct Device;
+
+/* PCI BAR mapping and extent come from the public PCI library; timerBase is
+ * the clock to use (xhci-clock.h). */
+s32 xhci_bios_handoff(volatile u8 *base, u32 size, struct Device *timerBase);
 
 #endif

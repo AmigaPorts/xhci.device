@@ -55,7 +55,9 @@ controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
   Poseidon itself (4.x, 5.x) will not work.
 - [PiStorm32-lite](https://github.com/PiStorm/pistorm32-lite) with a Raspberry Pi 4B or CM4.
 - Emu68 1.1 alpha.1 or later — needed to map the PCIe BAR window into the lower 4 GB.
-- `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library).
+- `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library) —
+  on a Raspberry Pi. Without it the driver serves PCI controllers only, and takes the time
+  from `timer.device` instead of the Pi's system timer.
 - `bcmpcie.library` — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
   **required for unit 1+ (the VL805 and any other PCIe controller)**.
 - `otg_mode=1` in `config.txt` if you want to use the OTG port.

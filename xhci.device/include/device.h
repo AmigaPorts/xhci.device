@@ -17,6 +17,7 @@
 
 #include <types.h>
 #include <exec/io.h>
+#include <devices/timer.h>
 
 #define LIB_MIN_VERSION 39 /* we use memory pools */
 
@@ -73,7 +74,9 @@ struct XHCIDevice
 	ULONG segList;
 	struct ExecBase *sysBase; /* cached: $4 is an Amiga-bus read on PiStorm */
 	struct Library *utilityBase;
-	struct Library *gic400Base;
+	struct Library *gic400Base;  /* the Pi's onboard port only; NULL where there is none */
+	struct timerequest timerReq; /* holds timer.device open while timerBase is set */
+	struct Device *timerBase;    /* the clock without gic400.library; NULL = the Pi's (xhci-clock.h) */
 	struct Library *pcieBase;    /* NULL until first PCIe unit opens */
 	struct reset_guard resetGuard; /* pre-reset DMA quiesce hooks */
 	struct SignalSemaphore openLock; /* held through each open and close, whose waits break Exec's Forbid(); expunge only tries it */

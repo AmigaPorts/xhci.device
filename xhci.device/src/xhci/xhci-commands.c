@@ -9,7 +9,7 @@
 
 #include <iomem.h>
 #include <memory.h>
-#include <timing.h>
+#include <xhci/xhci-clock.h>
 
 #include <xhci/xhci.h>
 #include <xhci/xhci-commands.h>
@@ -116,7 +116,7 @@ static void xhci_start_head_command_clock(struct xhci_ctrl *ctrl)
         return;
 
     struct pending_command *cmd = (struct pending_command *)head;
-    cmd->deadline_us = get_time() + CMD_TIMEOUT_MS * 1000UL;
+    cmd->deadline_us = xhci_clock_us(ctrl->timerBase) + CMD_TIMEOUT_MS * 1000UL;
     cmd->deadline_active = TRUE;
 }
 
@@ -610,7 +610,7 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
 {
     if (ctrl->cmd_abort_pending)
     {
-        if (!time_deadline_passed(get_time(), ctrl->cmd_abort_deadline_us))
+        if (!time_deadline_passed(xhci_clock_us(ctrl->timerBase), ctrl->cmd_abort_deadline_us))
             return; /* still waiting for COMP_CMD_ABORT + COMP_CMD_STOP */
 
         Kprintf("No Command Ring Stopped event %lu ms after the abort (CRCR 0x%lx); taking the ring as stopped\n",
@@ -628,7 +628,7 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
     if (!cmd->deadline_active)
         return; /* abort already fired */
 
-    if (!time_deadline_passed(get_time(), cmd->deadline_us))
+    if (!time_deadline_passed(xhci_clock_us(ctrl->timerBase), cmd->deadline_us))
         return; /* not timed out yet */
 
     Kprintf("Command timeout: type=%s trb_dma=%lx slot=%ld — asserting Command Abort (CA)\n",
@@ -647,7 +647,7 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
     }
 
     ctrl->cmd_abort_pending = TRUE;
-    ctrl->cmd_abort_deadline_us = get_time() + CMD_ABORT_TIMEOUT_MS * 1000UL;
+    ctrl->cmd_abort_deadline_us = xhci_clock_us(ctrl->timerBase) + CMD_ABORT_TIMEOUT_MS * 1000UL;
     /* Ring is running — assert CA and wait for hardware events. */
     xhci_writeq(&ctrl->hcor->or_crcr, CMD_RING_ABORT);
 }

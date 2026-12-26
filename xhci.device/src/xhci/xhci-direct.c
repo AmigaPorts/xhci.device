@@ -35,6 +35,7 @@
 #include <xhci/xhci.h>
 #include <xhci/xhci-descriptors.h>
 #include <xhci/xhci-direct.h>
+#include <xhci/xhci-clock.h>
 #include <xhci/xhci-endpoint.h>
 #include <xhci/xhci-root-hub.h>
 #include <xhci/xhci-submit.h>
@@ -307,7 +308,7 @@ static LONG direct_device_submit(struct xhci_ctrl *ctrl, u32 tok,
     io->data = data;
     io->data_length = length;
     io->cookie = cookie;
-    xhci_xfer_set_timeout(io, naktimeout_ms);
+    xhci_xfer_set_timeout(io, xhci_clock_us(ctrl->timerBase), naktimeout_ms);
 
     if (setup)
     {
