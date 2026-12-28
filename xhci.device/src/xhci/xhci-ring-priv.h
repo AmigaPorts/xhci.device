@@ -13,16 +13,12 @@
 #include <xhci/xhci.h>
 #include <xhci/xhci-ring.h>
 
-struct xhci_segment
-{
-	union xhci_trb *trbs;
-	/* private to HCD */
-	struct xhci_segment *next;
-};
+#include "xhci-segment.h"
 
 struct xhci_ring
 {
 	struct ExecBase *sysBase; /* the owning ctrl's cached SysBase */
+    struct usb_device *owner;
 	BOOL is_event_ring;
 	u8 ep_index; /* for transfer rings, the endpoint index this ring is associated with. For event rings, unused and set to 0. */
 	u16 stream_id; /* SS bulk stream ring: the stream id this ring serves (doorbell target); 0 = default ring */
@@ -32,7 +28,7 @@ struct xhci_ring
 	/* This ring's in-flight TDs.  Owned and tracked by the endpoint layer
 	 * (xhci-td.c is the only code that looks inside); transfer rings only,
 	 * NULL for event/command rings. */
-	struct TransferDescriptorList *td_list;
+	struct xhci_td_list *td_list;
 
 	struct xhci_segment *first_seg;
 	union xhci_trb *enqueue;

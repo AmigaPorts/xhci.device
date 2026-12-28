@@ -33,6 +33,23 @@
 #include <xhci/xhci-handoff.h>
 #include <xhci/xhci-direct.h>
 #include <config.h>
+#ifdef XHCI_PC_EARLY_HANDOFF
+#include "pci_claim.h"
+
+BOOL xhci_release_firmware_claims(struct XHCIDevice *device)
+{
+    struct XHCIPciClaim **link = &device->claims;
+
+    while (*link)
+    {
+        if (!release_claim(device, link))
+        {
+            link = &(*link)->next;
+        }
+    }
+    return device->claims == NULL;
+}
+#endif
 
 static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 								  struct xhci_hccr **hccr,
@@ -142,12 +159,18 @@ static BOOL pcie_xhci_is_supported(struct Library *pcielibBase, struct pci_dev *
 #define PCI_DEVICE_ID_VIA_VL805 0x3483
 
 /* Derive controller quirks from the PCI identity (mirrors the VL805 entries in
- * Linux xhci_pci_quirks).  pci_dev == NULL is the onboard BCM2711 controller,
- * which needs no quirks (Linux only applies system-PM quirks there). */
+ * Linux xhci_pci_quirks).  pci_dev == NULL is the onboard BCM2711 controller:
+ * Linux applies only system-PM quirks there, but its USB2 port goes deaf to
+ * attach and detach once software disables it (measured on a CM4), so port
+ * disables are ignored. */
 static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ctrl, struct pci_dev *pd)
 {
 	if (!pd)
+	{
+		ctrl->quirks |= XHCI_QUIRK_BROKEN_PORT_PED;
+		Kprintf("[xhci] %s: onboard controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
 		return;
+	}
 
 	if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
 	{
@@ -159,11 +182,13 @@ static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ct
 }
 
 /*
- * Map BAR, get register pointers and enable bus mastering
+ * Map BAR, obtain firmware ownership and get register pointers
  */
-static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
+static s32 pcie_xhci_init(struct XHCIDevice *device, struct pci_dev *pd,
 						  struct xhci_hccr **hccr, struct xhci_hcor **hcor)
 {
+    struct Library *pcielibBase = device->pcieBase;
+
 	*hccr = (struct xhci_hccr *)pd->base_address[0];
 	if (!*hccr)
 	{
@@ -181,7 +206,44 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	 * library for its decoded extent instead of treating that mask as bytes. */
 	if (GetBoardAttrsA(pd, tags) != 1)
 		return -EINVAL;
-	s32 result = xhci_bios_handoff((volatile u8 *)*hccr, size);
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+    if (size < 40 || size - 1 > (uintptr_t)-1 - (uintptr_t)*hccr)
+    {
+        return -EINVAL;
+    }
+
+    struct XHCIPciClaim *claim = *find_claim(device, pd);
+    if (!claim || claim->blocked ||
+        (claim->base && (claim->base != *hccr || claim->size != size)) ||
+        !enable_claim_memory(pcielibBase, claim, size))
+    {
+        return -EIO;
+    }
+
+    u32 offset = HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase));
+    if (offset < 32 || (offset & 3U) || !claim_registers_fit(*hccr, offset, size))
+    {
+        return -EINVAL;
+    }
+
+    s32 result;
+    if (claim->base)
+    {
+        result = xhci_check_handoff(claim->legacy);
+    }
+    else
+    {
+        result = xhci_acquire_handoff((volatile u8 *)*hccr, size, &claim->legacy);
+        if (!result)
+        {
+            claim->base = *hccr;
+            claim->size = size;
+        }
+    }
+#else
+    s32 result = xhci_bios_handoff((volatile u8 *)*hccr, size);
+#endif
 	if (result)
 	{
 		Kprintf("[xhci] %s: firmware handoff failed: %ld\n", __func__, result);
@@ -190,13 +252,16 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	Kprintf("[xhci] %s: firmware handoff complete\n", __func__);
 	KprintfT("[xhci] %s: init mapped hccr %lx\n", __func__, *hccr);
 
+#ifdef XHCI_PC_EARLY_HANDOFF
+    *hcor = (struct xhci_hcor *)((uintptr_t)*hccr + offset);
+#else
 	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr +
 								 HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
+#endif
 
 	KprintfT("[xhci] %s: init hccr %lx and hcor %lx hc_length %lu\n",
 			__func__, *hccr, *hcor, (ULONG)HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
 
-	pci_set_master(pd);
 	return 0;
 }
 
@@ -205,7 +270,9 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 							   struct xhci_hcor **ret_hcor,
 							   struct XHCIDevice *device)
 {
+#ifndef XHCI_PC_EARLY_HANDOFF
 	struct ExecBase *SysBase = device->sysBase;
+#endif
 	/* Lazily open the PCI library on first PCIe unit access */
 	if (xhci_open_pcie_library(device) != 0)
 	{
@@ -236,23 +303,138 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 		return UHIOERR_BADPARAMS;
 	}
 
+#ifdef XHCI_PC_EARLY_HANDOFF
+    s32 claimed = claim_board(device, pd);
+    if (claimed)
+    {
+        return claimed;
+    }
+#else
 	if (!SetBoardAttrs(pd, PRM_BoardOwner, (ULONG)FindTask(NULL), TAG_DONE))
 	{
 		Kprintf("[xhci] %s: PCI device already owned by another task\n", __func__);
 		return UHIOERR_BADPARAMS;
 	}
+#endif
 
-	s32 result = pcie_xhci_init(pcielibBase, pd, ret_hccr, ret_hcor);
+	s32 result = pcie_xhci_init(device, pd, ret_hccr, ret_hcor);
 	if (result != 0)
 	{
 		Kprintf("[xhci] %s: Failed to initialize XHCI PCI device: %ld\n", __func__, result);
+#ifdef XHCI_PC_EARLY_HANDOFF
+        release_claim(device, find_claim(device, pd));
+#else
 		SetBoardAttrs(pd, PRM_BoardOwner, 0UL, TAG_DONE);
+#endif
 		return result;
 	}
 
 	*ret_pci_dev = pd;
 	return 0;
 }
+
+static BOOL tree_matches(APTR DeviceTreeBase, CONST_STRPTR path, const char *name, ULONG size)
+{
+    APTR key = DT_OpenKey(path);
+    if (!key)
+    {
+        return FALSE;
+    }
+
+    APTR prop = DT_FindProperty(key, (CONST_STRPTR) "compatible");
+    const UBYTE *value = prop ? DT_GetPropValue(prop) : NULL;
+    ULONG left = value ? DT_GetPropLen(prop) : 0;
+    BOOL found = FALSE;
+
+    while (left >= size)
+    {
+        if (!memcmp(value, name, size))
+        {
+            found = TRUE;
+            break;
+        }
+
+        while (left)
+        {
+            --left;
+            if (!*value++)
+            {
+                break;
+            }
+        }
+    }
+
+    DT_CloseKey(key);
+    return found;
+}
+
+/* A bootloader-supplied tree can override the default root compatible. */
+static BOOL is_pc_host(struct ExecBase *SysBase)
+{
+    APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
+    static const char pc[] = "emu68,pc";
+    static const char acpi[] = "emu68,acpi-namespace";
+
+    return DeviceTreeBase &&
+           (tree_matches(DeviceTreeBase, (CONST_STRPTR) "/", pc, sizeof(pc)) ||
+            tree_matches(DeviceTreeBase, (CONST_STRPTR) "/acpi", acpi, sizeof(acpi)));
+}
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+static s32 prepare_firmware_controller(struct XHCIDevice *device, struct pci_dev *pd)
+{
+    struct Library *pcielibBase = device->pcieBase;
+    struct xhci_hccr *hccr;
+    struct xhci_hcor *hcor;
+
+    s32 result = pcie_xhci_init(device, pd, &hccr, &hcor);
+    if (result)
+    {
+        return result;
+    }
+
+    struct XHCIPciClaim *claim = *find_claim(device, pd);
+    return xhci_stop_firmware(hcor, claim->legacy, pcielibBase, pd, &claim->blocked);
+}
+
+s32 xhci_prepare_firmware_controllers(struct XHCIDevice *device)
+{
+    struct ExecBase *SysBase = device->sysBase;
+    if (!is_pc_host(SysBase) || xhci_open_pcie_library(device))
+    {
+        return 0;
+    }
+
+    struct Library *pcielibBase = device->pcieBase;
+    struct pci_dev *pd = NULL;
+    s32 result = 0;
+
+    while ((pd = pci_find_class(0x0c0330, pd)))
+    {
+        if (!pcie_xhci_is_supported(pcielibBase, pd))
+        {
+            result = -EBUSY;
+            break;
+        }
+
+        result = claim_board(device, pd);
+        if (!result)
+        {
+            result = prepare_firmware_controller(device, pd);
+        }
+        if (result)
+        {
+            break;
+        }
+    }
+
+    if (result && !xhci_release_firmware_claims(device))
+    {
+        return -EIO;
+    }
+    return result;
+}
+#endif
 
 static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 							struct xhci_hccr *hccr, struct xhci_hcor *hcor)
@@ -268,6 +450,27 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	xhci_ctrl->sysBase = unit->sysBase;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
 	xhci_ctrl->pci_dev = pci_dev;
+    if (pci_dev && is_pc_host(SysBase))
+    {
+        xhci_ctrl->dma_pcie = unit->device->pcieBase;
+#ifdef XHCI_PC_EARLY_HANDOFF
+        struct XHCIPciClaim *claim = *find_claim(unit->device, pci_dev);
+        if (!claim || claim->blocked || !owns_board(xhci_ctrl->dma_pcie, claim))
+        {
+            FreeMem(xhci_ctrl, sizeof(*xhci_ctrl));
+            return -EBUSY;
+        }
+        xhci_ctrl->reset_unit = unit;
+        xhci_ctrl->claim_blocked = &claim->blocked;
+        xhci_ctrl->legacy = claim->legacy;
+#endif
+    }
+    else if (pci_dev)
+    {
+        struct Library *pcielibBase = unit->device->pcieBase;
+        pci_set_master(pci_dev);
+    }
+
 	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
 
 	s32 result = xhci_register(xhci_ctrl, hccr, hcor);
@@ -296,6 +499,9 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	return UHIOERR_NO_ERROR;
 
 err_shutdown_irq:
+#ifdef XHCI_PC_EARLY_HANDOFF
+    UnitTaskStop(unit);
+#endif
 	xhci_int_shutdown(unit);
 err_deregister:
 	xhci_deregister(xhci_ctrl);
@@ -318,7 +524,13 @@ static void unit_release_controller(struct XHCIUnit *unit, struct pci_dev *pci_d
 	struct ExecBase *SysBase = unit->sysBase;
 	struct Library *pcielibBase = unit->device->pcieBase;
 	if (pcielibBase && pci_dev)
+#ifdef XHCI_PC_EARLY_HANDOFF
+    {
+        release_claim(unit->device, find_claim(unit->device, pci_dev));
+    }
+#else
 		SetBoardAttrs(pci_dev, PRM_BoardOwner, 0UL, TAG_DONE);
+#endif
 	hw_claim_release(SysBase, &unit->onboard_claim);
 }
 

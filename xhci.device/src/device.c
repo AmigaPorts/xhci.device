@@ -138,7 +138,12 @@ s32 xhci_open_pcie_library(struct XHCIDevice *base)
 static void xhci_close_libraries(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
+#ifdef XHCI_PC_EARLY_HANDOFF
+    /* A retained claim borrows a board from the PCI catalog. */
+    if (base->pcieBase != NULL && !base->claims)
+#else
     if (base->pcieBase != NULL)
+#endif
     {
         CloseLibrary(base->pcieBase);
         base->pcieBase = NULL;
@@ -269,6 +274,26 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
 
     base->resetWarned = 0;
     base->resetPendingUnits = 0;
+#ifdef XHCI_PC_EARLY_HANDOFF
+    /* Stop firmware DMA before the first storage driver requests mastering.
+     * Keep each successful claim until unit close or unused device expunge. */
+    base->claims = NULL;
+    s32 result = xhci_prepare_firmware_controllers(base);
+    xhci_close_libraries(base);
+    if (result)
+    {
+        Kprintf("[xhci] early firmware handoff failed: %ld\n", result);
+        if (base->claims)
+        {
+            /* PCI could not relinquish an owner. Keep its storage resident. */
+            return NULL;
+        }
+        ULONG size = (ULONG)base->device.dd_Library.lib_NegSize + base->device.dd_Library.lib_PosSize;
+        FreeMem((APTR)((ULONG)base - base->device.dd_Library.lib_NegSize), size);
+        return NULL;
+    }
+#endif
+
     InitSemaphore(&base->openLock);
     if (reset_guard_install(&base->resetGuard, SysBase, xhci_reset_prepare, base,
                             (CONST_STRPTR)"xhci.device"))
@@ -442,6 +467,15 @@ ULONG expungeLib(struct XHCIDevice *base asm("a6"))
     }
     else
     {
+#ifdef XHCI_PC_EARLY_HANDOFF
+        if (!xhci_release_firmware_claims(base))
+        {
+            ReleaseSemaphore(&base->openLock);
+            return 0;
+        }
+        xhci_close_libraries(base);
+#endif
+
         /* The ColdReboot vector may have been re-patched on top of our
          * stub — then the code must stay resident. */
         if (!reset_guard_remove(&base->resetGuard))

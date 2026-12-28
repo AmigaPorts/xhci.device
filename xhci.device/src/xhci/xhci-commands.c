@@ -12,6 +12,7 @@
 #include <timing.h>
 
 #include <xhci/xhci.h>
+#include <xhci/xhci-dma.h>
 #include <xhci/xhci-commands.h>
 #include <xhci/xhci-context.h>
 #include <xhci/xhci-descriptors.h>
@@ -40,7 +41,7 @@ typedef void (*command_handler)(struct xhci_ctrl *ctrl, struct pending_command *
 struct pending_command
 {
     struct MinNode node;
-    dma_addr_t cmd_trb_dma;  /* value from queue_trb */
+    dma_addr_t cmd_trb_dma;  /* CPU reference returned by the software ring */
     struct usb_device *udev; /* for slot/endpoint checks */
     u8 ep_index;             /* endpoint index encoded into the command */
     command_handler complete;
@@ -134,7 +135,13 @@ static void xhci_fail_timed_out_command(struct pending_command *cmd)
                 cmd->udev ? (LONG)cmd->udev->slot_id : -1L,
                 cmd->type == TRB_DISABLE_SLOT ? "; forcing software teardown" : "");
         if (cmd->udev)
+        {
+            if (cmd->type == TRB_DISABLE_SLOT)
+            {
+                xhci_dma_hold_slot(cmd->udev->controller, cmd->udev->slot_id, cmd->udev);
+            }
             xhci_udev_free(cmd->udev);
+        }
         break;
 
     case TRB_ADDR_DEV:
@@ -376,7 +383,7 @@ static void handle_enable_slot(struct xhci_ctrl *ctrl, struct pending_command *c
     KprintfT("assigned slot_id=%lu\n", (ULONG)slot_id);
 
     /* Point to output device context in dcbaa. */
-    ctrl->dcbaa->dev_context_ptrs[slot_id] = le64((dma_addr_t)udev->out_ctx->bytes);
+    ctrl->dcbaa->dev_context_ptrs[slot_id] = le64(udev->out_ctx->bus);
 
     cache_pre_dma(&ctrl->dcbaa->dev_context_ptrs[slot_id], sizeof(__le64), DMA_ReadFromRAM);
     KprintfT("DCBAA[%lu]=%lx\n", (ULONG)slot_id, (ULONG)le64(ctrl->dcbaa->dev_context_ptrs[slot_id]));
@@ -387,19 +394,20 @@ static void handle_enable_slot(struct xhci_ctrl *ctrl, struct pending_command *c
 
 static void handle_disable_slot(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
 {
-    (void)ctrl;
     const u32 status = le32(event->event_cmd.status);
     const xhci_comp_code comp = GET_COMP_CODE(status);
 
     KprintfT("event status=%08lx flags=%08lx\n", (ULONG)status, (ULONG)le32(event->event_cmd.flags));
     if (comp != COMP_SUCCESS)
     {
+        xhci_dma_hold_slot(ctrl, cmd->udev->slot_id, cmd->udev);
         Kprintf("ERROR: Disable Slot command failed for slot %lu (comp=%lu).\n",
                 (ULONG)cmd->udev->slot_id, (ULONG)comp);
     }
     else
     {
         KprintfT("Disabled slot %lu successfully (comp=%lu).\n", (ULONG)cmd->udev->slot_id, (ULONG)comp);
+        xhci_dma_slot_disabled(ctrl, cmd->udev->slot_id);
     }
     cmd->udev->slot_state = USB_DEV_SLOT_STATE_DISABLED;
     xhci_udev_free(cmd->udev);
@@ -541,8 +549,7 @@ static u64 xhci_cmd_ring_resume_ptr(struct xhci_ctrl *ctrl)
         return xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
 
     const struct pending_command *next = (const struct pending_command *)head;
-    const union xhci_trb *trb = (const union xhci_trb *)next->cmd_trb_dma;
-    return (u64)next->cmd_trb_dma | (le32(trb->generic.field[3]) & TRB_CYCLE);
+    return xhci_ring_get_deq_ptr_for_trb(ctrl->cmd_ring, next->cmd_trb_dma);
 }
 
 /*
@@ -659,7 +666,7 @@ void xhci_dispatch_command_event(struct xhci_ctrl *ctrl, union xhci_trb *event)
 {
     struct ExecBase *SysBase = ctrl->sysBase;
     const xhci_comp_code comp = (xhci_comp_code)GET_COMP_CODE(le32(event->event_cmd.status));
-    const dma_addr_t trb_addr = (dma_addr_t)le64(event->event_cmd.cmd_trb);
+    const dma_addr_t trb_addr = xhci_ring_trb_cpu(ctrl->cmd_ring, le64(event->event_cmd.cmd_trb));
 
     /* COMP_CMD_STOP means the command ring has stopped after a CA abort.
      * The aborted command is handled by COMP_CMD_ABORT below; here the abort
@@ -769,7 +776,7 @@ void xhci_configure_endpoints(struct usb_device *udev, struct xhci_container_ctx
     struct ExecBase *SysBase = udev->sysBase;
 
     cache_pre_dma(in_ctx->bytes, in_ctx->size, DMA_ReadFromRAM);
-    xhci_queue_command(udev, ctx_change ? TRB_EVAL_CONTEXT : TRB_CONFIG_EP, (dma_addr_t)in_ctx->bytes, req, NULL);
+    xhci_queue_command(udev, ctx_change ? TRB_EVAL_CONTEXT : TRB_CONFIG_EP, in_ctx->bus, req, NULL);
 }
 
 /**
@@ -845,7 +852,7 @@ static void xhci_set_address(struct usb_device *udev, struct xhci_xfer *req)
         xhci_dump_slot_ctx("[xhci-commands] ADDR_DEV parent hub:", udev->parent, FALSE);
 #endif
 
-    xhci_queue_command(udev, TRB_ADDR_DEV, (dma_addr_t)udev->in_ctx->bytes, req, NULL);
+    xhci_queue_command(udev, TRB_ADDR_DEV, udev->in_ctx->bus, req, NULL);
 }
 
 void xhci_address_device(struct usb_device *udev, struct xhci_xfer *req)

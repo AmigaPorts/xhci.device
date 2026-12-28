@@ -284,9 +284,9 @@ struct xhci_erst;
 struct xhci_intr_reg;
 struct usb_device;
 struct ep_context;
-struct TransferDescriptorList;
+struct xhci_td_list;
 
-struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
+struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, struct usb_device *owner, u32 num_segs,
 							BOOL link_trbs, BOOL is_event_ring, u8 ep_index, u32 max_packet_size);
 void xhci_ring_free(struct xhci_ctrl *ctrl, struct xhci_ring *ring);
 
@@ -300,8 +300,8 @@ void xhci_ring_set_stream_id(struct xhci_ring *ring, u16 stream_id);
 /* The ring's in-flight TD list (opaque here; only the TD tracker looks
  * inside).  Set by xhci_td_create_list, cleared by xhci_td_destroy_list;
  * NULL for event/command rings. */
-void xhci_ring_set_td_list(struct xhci_ring *ring, struct TransferDescriptorList *td_list);
-struct TransferDescriptorList *xhci_ring_get_td_list(struct xhci_ring *ring);
+void xhci_ring_set_td_list(struct xhci_ring *ring, struct xhci_td_list *td_list);
+struct xhci_td_list *xhci_ring_get_td_list(struct xhci_ring *ring);
 /* Room by position: can num_trbs be queued at the enqueue without entering the
  * segment where the oldest TD on the ring starts (oldest: its first TRB, 0 if
  * the ring holds none)?  See xhci-ring.c. */
@@ -312,6 +312,7 @@ void xhci_ring_ack_events(struct xhci_ctrl *ctrl);
 union xhci_trb *xhci_ring_get_event_trb(struct xhci_ring *ring);
 
 u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring);
+dma_addr_t xhci_ring_trb_cpu(struct xhci_ring *ring, u64 address);
 u32 xhci_ring_get_deq_ptr_for_trb(struct xhci_ring *ring, dma_addr_t trb_addr);
 
 void xhci_ring_set_max_packet_size(struct xhci_ring *ring, u32 max_packet_size);

@@ -180,6 +180,28 @@ static BOOL xhci_clear_message_enable(struct Library *pcielibBase, struct pci_de
 	return !(pci_read_config_word(reg, pd) & enable);
 }
 
+#ifdef XHCI_PC_EARLY_HANDOFF
+BOOL xhci_quiesce_interrupts(struct XHCIUnit *unit)
+{
+    struct Library *pcielibBase = unit->device->pcieBase;
+    struct pci_dev *pd = unit->xhci_ctrl->pci_dev;
+
+    /* A halted controller can still leave its INTx route enabled across
+     * reboot. Remove only this server and let the provider mask the line. */
+    if (GetIntVectorType(pd) == PCI_IRQ_INTX)
+    {
+        RemIntVectorServer(pd, 0, &unit->irq_isr);
+    }
+
+    BOOL msi = xhci_clear_message_enable(pcielibBase, pd, PCI_CAP_ID_MSI,
+                                         PCI_MSI_FLAGS, PCI_MSI_FLAGS_ENABLE);
+    BOOL msix = xhci_clear_message_enable(pcielibBase, pd, PCI_CAP_ID_MSIX,
+                                          PCI_MSIX_FLAGS, PCI_MSIX_FLAGS_ENABLE);
+
+    return msi && msix;
+}
+#endif
+
 static s32 xhci_pci_int_enable(struct XHCIUnit *unit)
 {
 	struct xhci_ctrl *ctrl = unit->xhci_ctrl;

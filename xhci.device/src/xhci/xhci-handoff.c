@@ -9,10 +9,45 @@
 #define XHCI_LEGACY_SUPPORT 1U
 #define XHCI_BIOS_OWNED (1U << 16)
 #define XHCI_OS_OWNED (1U << 24)
+#define XHCI_LEGACY_SMI_ENABLES 0x0000e011U
 #define XHCI_HANDOFF_TIMEOUT_US 1000000U
 
-s32 xhci_bios_handoff(volatile u8 *base, u32 size)
+/* Only use the address validated during acquisition. Never assert OS Owned
+ * again to mask an intervening change of ownership. */
+s32 xhci_check_handoff(volatile u8 *legacy)
 {
+    if (!legacy)
+    {
+        return 0;
+    }
+
+    u32 control = mmio_read32(legacy + 4);
+    u32 value = mmio_read32(legacy);
+    if (control == 0xffffffffU || value == 0xffffffffU)
+    {
+        return -ENODEV;
+    }
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+    if ((value & 0xffU) != XHCI_LEGACY_SUPPORT)
+    {
+        return -EIO;
+    }
+#endif
+
+    if ((control & XHCI_LEGACY_SMI_ENABLES) ||
+        (value & (XHCI_BIOS_OWNED | XHCI_OS_OWNED)) != XHCI_OS_OWNED)
+    {
+        return -EIO;
+    }
+
+    return 0;
+}
+
+s32 xhci_acquire_handoff(volatile u8 *base, u32 size, volatile u8 **legacy)
+{
+    *legacy = 0;
+
 	if (!base || size < 20 || size - 1 > (uintptr_t)-1 - (uintptr_t)base)
 		return -EINVAL;
 
@@ -27,10 +62,21 @@ s32 xhci_bios_handoff(volatile u8 *base, u32 size)
 		u32 value = mmio_read32(base + offset);
 		if (value == 0xffffffffU)
 			return -ENODEV;
+
+		/* Relative links must leave room for the next header in the BAR. */
+		u32 next = ((value >> 8) & 0xffU) * 4U;
+		if (next > size - offset - 4)
+		{
+			return -EINVAL;
+		}
+
 		if ((value & 0xffU) == XHCI_LEGACY_SUPPORT)
 		{
-			if (offset > size - 8)
+			if (offset > size - 8 || (next && next < 8))
+			{
 				return -EINVAL;
+			}
+
 			/* Byte access preserves the BIOS semaphore, which firmware may
 			 * change concurrently. Assert our semaphore even if BIOS is idle. */
 			u8 owned = mmio_read8(base + offset + 3);
@@ -52,14 +98,18 @@ s32 xhci_bios_handoff(volatile u8 *base, u32 size)
 			if (control == 0xffffffffU)
 				return -ENODEV;
 			mmio_write32(control & 0xe00e1feeU, base + offset + 4);
-			return 0;
+
+			/* Flush the posted write before allowing controller reset.
+			 * Status can change independently of the five enables. */
+            s32 result = xhci_check_handoff(base + offset);
+            if (!result)
+            {
+                *legacy = base + offset;
+            }
+            return result;
 		}
-		u32 next = ((value >> 8) & 0xffU) * 4U;
 		if (!next)
 			return 0;
-		/* Relative links always advance; bounds prevent wrap and cycles. */
-		if (next > size - offset)
-			return -EINVAL;
 		offset += next;
 	}
 	return 0; /* No legacy support capability. */

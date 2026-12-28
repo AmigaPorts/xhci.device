@@ -3,7 +3,8 @@
  * DMA mapping of transfer buffers; the vocabulary (span, mapping, extent,
  * link piece) is in xhci-dma.h.
  *
- * The PCIe engine reaches only Emu68 (Pi DRAM) RAM, so Chip RAM and Zorro or
+ * PC controllers use PCI-owned payload pages for every transfer. On Pi the
+ * PCIe engine reaches only Emu68 (Pi DRAM) RAM, so Chip RAM and Zorro or
  * accelerator Fast RAM always bounce.  A device-writes-RAM (IN) DMA is
  * invalidated before and after, which is safe only on whole cache lines: a
  * caller's line shared with other data would lose that data's writes.  So an
@@ -19,6 +20,8 @@
 #include <config.h>
 #include <debug.h>
 #include <memory.h>
+#define BCMPCIE_BASE_NAME pcielibBase
+#include <proto/bcmpcie.h>
 
 #include <xhci/xhci.h>
 #include <xhci/xhci-dma.h>
@@ -33,6 +36,266 @@
 #undef KprintfT
 #define KprintfT(fmt, ...) PrintPistorm("[xhci-dma] %s: " fmt, __func__, ##__VA_ARGS__)
 #endif
+
+#define PCI_DMA_PAGE 4096U
+#define PCI_DMA_PAD (PCI_DMA_PAGE - 1U)
+#define PCI_DMA_CACHE_PAGES 8U
+
+/* The board API translates one address at a time. A single extent requires
+ * consecutive bus pages with the same offsets in both address spaces. */
+static BOOL pci_buffer_address(struct xhci_ctrl *ctrl, struct xhci_pci_buffer *buf, u32 align)
+{
+    struct Library *pcielibBase = ctrl->dma_pcie;
+    struct pci_dev *board = ctrl->pci_dev;
+    dma_addr_t bus = (dma_addr_t)pci_logic_to_physic_addr(buf->data, board);
+
+    if (!bus || (bus & PCI_DMA_PAD) || bus > 0xffffffffU - (align - 1))
+    {
+        return FALSE;
+    }
+
+    /* A larger alignment applies on the bus. The two address spaces may
+     * disagree above bit 11. The padding covers both alignment steps. */
+    const dma_addr_t aligned = ALIGN_UP(bus, align);
+    buf->data += aligned - bus;
+    bus = aligned;
+    if (bus > 0xffffffffU - (buf->capacity - 1))
+    {
+        return FALSE;
+    }
+
+    for (u32 offset = 0; offset < buf->capacity; offset += PCI_DMA_PAGE)
+    {
+        UBYTE *cpu = buf->data + offset;
+        const dma_addr_t page = bus + offset;
+
+        if ((dma_addr_t)pci_logic_to_physic_addr(cpu, board) != page ||
+            pci_physic_to_logic_addr((APTR)page, board) != cpu ||
+            (dma_addr_t)pci_logic_to_physic_addr(cpu + PCI_DMA_PAD, board) != page + PCI_DMA_PAD ||
+            pci_physic_to_logic_addr((APTR)(page + PCI_DMA_PAD), board) != cpu + PCI_DMA_PAD)
+        {
+            return FALSE;
+        }
+    }
+
+    buf->bus = bus;
+    return TRUE;
+}
+
+static void pci_buffer_free(struct xhci_ctrl *ctrl, struct xhci_pci_buffer *buf)
+{
+    struct ExecBase *SysBase = ctrl->sysBase;
+    struct Library *pcielibBase = ctrl->dma_pcie;
+
+    ReleaseDMAMemoryForBoard(ctrl->pci_dev, buf->allocation, buf->allocation_size);
+    pool_free(ctrl->metaPool, buf);
+}
+
+static struct xhci_pci_buffer *pci_buffer_alloc(struct xhci_ctrl *ctrl, u32 length, u32 align)
+{
+    struct ExecBase *SysBase = ctrl->sysBase;
+    struct Library *pcielibBase = ctrl->dma_pcie;
+
+    if (!length || !align || (align & (align - 1)) || length > 0xffffffffU - PCI_DMA_PAD)
+    {
+        return NULL;
+    }
+
+    if (align < PCI_DMA_PAGE)
+    {
+        align = PCI_DMA_PAGE;
+    }
+
+    const u32 capacity = ALIGN_UP(length, PCI_DMA_PAGE);
+    if (capacity > 0xffffffffU - (align - 1))
+    {
+        return NULL;
+    }
+
+    struct xhci_pci_buffer *buf = pool_alloc(ctrl->metaPool, sizeof(*buf));
+    if (!buf)
+    {
+        return NULL;
+    }
+
+    buf->capacity = capacity;
+    buf->allocation_size = capacity + (align - 1);
+    buf->allocation = AllocateDMAMemoryForBoard(ctrl->pci_dev, buf->allocation_size, 0);
+    if (!buf->allocation)
+    {
+        pool_free(ctrl->metaPool, buf);
+        return NULL;
+    }
+
+    buf->data = (UBYTE *)ALIGN_UP((uintptr_t)buf->allocation, PCI_DMA_PAGE);
+    if ((uintptr_t)buf->allocation > ~(uintptr_t)0 - (buf->allocation_size - 1) ||
+        !pci_buffer_address(ctrl, buf, align))
+    {
+        pci_buffer_free(ctrl, buf);
+        return NULL;
+    }
+
+    buf->state = PCI_BUFFER_ACTIVE;
+    buf->submitted_slot = 0;
+    buf->owner = NULL;
+    buf->next = ctrl->pci_buffers;
+    ctrl->pci_buffers = buf;
+    return buf;
+}
+
+/* Controller objects retain their allocation until their owner retires.
+ * The owner exists before Enable Slot assigns a hardware slot number. */
+APTR xhci_dma_object_alloc(struct xhci_ctrl *ctrl, struct usb_device *owner,
+                           u32 size, u32 align, dma_addr_t *bus)
+{
+    *bus = 0;
+    if (!ctrl->dma_pcie)
+    {
+        APTR data = dma_zalloc(ctrl->dmaPool, align, size);
+        *bus = (dma_addr_t)data;
+        return data;
+    }
+
+    struct xhci_pci_buffer *buf = pci_buffer_alloc(ctrl, size, align);
+    if (!buf)
+    {
+        return NULL;
+    }
+
+    buf->state = PCI_BUFFER_OBJECT;
+    buf->owner = owner;
+    *bus = buf->bus;
+    memset(buf->data, 0, size);
+    return buf->data;
+}
+
+void xhci_dma_object_free(struct xhci_ctrl *ctrl, APTR ptr)
+{
+    if (!ctrl->dma_pcie)
+    {
+        dma_free(ctrl->dmaPool, ptr);
+        return;
+    }
+
+    for (struct xhci_pci_buffer **link = &ctrl->pci_buffers; *link; link = &(*link)->next)
+    {
+        struct xhci_pci_buffer *buf = *link;
+        if (buf->data == ptr && buf->state == PCI_BUFFER_OBJECT)
+        {
+            *link = buf->next;
+            pci_buffer_free(ctrl, buf);
+            return;
+        }
+    }
+}
+
+static struct xhci_pci_buffer *pci_buffer_get(struct xhci_ctrl *ctrl, u32 length)
+{
+    if (length <= PCI_DMA_PAGE && ctrl->idle_pci_pages)
+    {
+        for (struct xhci_pci_buffer *buf = ctrl->pci_buffers; buf; buf = buf->next)
+        {
+            if (buf->state == PCI_BUFFER_IDLE)
+            {
+                --ctrl->idle_pci_pages;
+                buf->state = PCI_BUFFER_ACTIVE;
+                buf->submitted_slot = 0;
+                return buf;
+            }
+        }
+    }
+
+    return pci_buffer_alloc(ctrl, length, PCI_DMA_PAGE);
+}
+
+static void pci_buffer_put(struct xhci_ctrl *ctrl, struct xhci_pci_buffer *buf)
+{
+    if (buf->state != PCI_BUFFER_ACTIVE)
+    {
+        return;
+    }
+
+    if (buf->capacity == PCI_DMA_PAGE && ctrl->idle_pci_pages < PCI_DMA_CACHE_PAGES)
+    {
+        buf->state = PCI_BUFFER_IDLE;
+        ++ctrl->idle_pci_pages;
+        return;
+    }
+
+    struct xhci_pci_buffer **link = &ctrl->pci_buffers;
+    while (*link != buf)
+    {
+        link = &(*link)->next;
+    }
+
+    *link = buf->next;
+    pci_buffer_free(ctrl, buf);
+}
+
+static void pci_buffer_wait_slot(struct xhci_pci_buffer *buf)
+{
+    if (buf && buf->state == PCI_BUFFER_ACTIVE && buf->submitted_slot)
+    {
+        buf->state = PCI_BUFFER_WAIT_SLOT;
+    }
+}
+
+void xhci_dma_span_wait_slot(const struct xhci_dma_span *span)
+{
+    pci_buffer_wait_slot(span->pci);
+    pci_buffer_wait_slot(span->link.pci);
+}
+
+void xhci_dma_slot_disabled(struct xhci_ctrl *ctrl, u32 slot)
+{
+    struct xhci_pci_buffer **link = &ctrl->pci_buffers;
+    while (*link)
+    {
+        struct xhci_pci_buffer *buf = *link;
+        if (buf->state == PCI_BUFFER_WAIT_SLOT && buf->submitted_slot == slot)
+        {
+            *link = buf->next;
+            pci_buffer_free(ctrl, buf);
+        }
+        else
+        {
+            link = &buf->next;
+        }
+    }
+}
+
+/* A failed Disable Slot can force software completion while hardware still
+ * owns descriptors. Keep outstanding buffers out of circulation until reset. */
+void xhci_dma_hold_slot(struct xhci_ctrl *ctrl, u32 slot, struct usb_device *owner)
+{
+    for (struct xhci_pci_buffer *buf = ctrl->pci_buffers; buf; buf = buf->next)
+    {
+        if ((slot && buf->submitted_slot == slot &&
+             (buf->state == PCI_BUFFER_ACTIVE || buf->state == PCI_BUFFER_WAIT_SLOT)) ||
+            (owner && buf->state == PCI_BUFFER_OBJECT && buf->owner == owner))
+        {
+            buf->state = PCI_BUFFER_HELD;
+            buf->owner = NULL;
+        }
+    }
+}
+
+void xhci_dma_shutdown(struct xhci_ctrl *ctrl, BOOL reset_ok)
+{
+    while (ctrl->pci_buffers)
+    {
+        struct xhci_pci_buffer *buf = ctrl->pci_buffers;
+        ctrl->pci_buffers = buf->next;
+
+        if (reset_ok || buf->state == PCI_BUFFER_IDLE)
+        {
+            pci_buffer_free(ctrl, buf);
+        }
+        /* On reset failure the metadata pool is going away. Leave potentially
+         * live board allocations reserved for the remainder of this boot. */
+    }
+    ctrl->idle_pci_pages = 0;
+}
 
 /**
  * bounce_alloc() - Allocate a bounce buffer from the smallest pool that holds it.
@@ -111,7 +374,8 @@ static inline u32 split_middle_len(const struct xhci_dma_span *span)
  * @length: bytes to transfer.
  * @flags: XHCI_MAP_*.
  *
- * In order: a buffer the PCIe engine can't reach bounces whole; an OUT, or an
+ * PC always uses a dedicated PCI buffer. On Pi a buffer the PCIe engine
+ * can't reach bounces whole; an OUT, or an
  * IN that owns its cache lines (XHCI_MAP_OWNS_LINES, or both ends on a line),
  * goes direct; an IN with XHCI_MAP_MAY_SPLIT and at least XHCI_SPLIT_MIN bytes
  * splits, if an edge slot is to be had; any other IN bounces whole.  No payload
@@ -135,6 +399,19 @@ BOOL xhci_dma_span_prepare(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
 		return TRUE;
 	if (!buffer)
 		return FALSE;
+
+    if (ctrl->dma_pcie)
+    {
+        span->pci = pci_buffer_get(ctrl, length);
+        if (!span->pci)
+        {
+            return FALSE;
+        }
+
+        span->bounce_buf = span->pci->data;
+        span->mapping = XHCI_DMA_BOUNCE;
+        return TRUE;
+    }
 
 	const BOOL reachable = dma_addr_reachable(&ctrl->dma_ctx, buffer, length);
 	const BOOL owns_lines = span->to_device || (flags & XHCI_MAP_OWNS_LINES) ||
@@ -263,7 +540,9 @@ u32 xhci_dma_span_extents(const struct xhci_dma_span *span, struct xhci_dma_exte
 		return n;
 	}
 	case XHCI_DMA_BOUNCE:
-		extents[0] = (struct xhci_dma_extent){(dma_addr_t)span->bounce_buf, span->length};
+        extents[0] = (struct xhci_dma_extent){
+            span->pci ? span->pci->bus : (dma_addr_t)span->bounce_buf, span->length
+        };
 		return 1;
 	case XHCI_DMA_DIRECT:
 		extents[0] = (struct xhci_dma_extent){(dma_addr_t)span->buffer, span->length};
@@ -271,7 +550,7 @@ u32 xhci_dma_span_extents(const struct xhci_dma_span *span, struct xhci_dma_exte
 	case XHCI_DMA_NONE:
 		break;
 	}
-	extents[0] = (struct xhci_dma_extent){(dma_addr_t)span->buffer, 0};
+    extents[0] = (struct xhci_dma_extent){0, 0};
 	return 1;
 }
 
@@ -289,21 +568,39 @@ u32 xhci_dma_span_extents(const struct xhci_dma_span *span, struct xhci_dma_exte
  * (the caller's buffer, or the whole bounce holding its copy) and cleaned; an
  * IN's slot is invalidated, and its bytes are copied home at unmap.
  *
- * Return: the slot, or NULL if the span holds one already (a TD crossing
+ * Return: the bus address, or zero if the span holds one already (a TD crossing
  * several Link TRBs) or there is none to be had; the caller then leaves the
  * TRB as it is.
  */
-APTR xhci_dma_span_link_piece(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
+dma_addr_t xhci_dma_span_link_piece(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
 							  u32 offset, u32 length)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
 
-	if (span->link.slot)
-		return NULL;
+    if (span->link.slot || !length || length > XHCI_LINK_SLOT_SIZE ||
+        offset > span->length || length > span->length - offset)
+    {
+        return 0;
+    }
 
-	APTR slot = slab_alloc(&ctrl->bounce_link);
-	if (!slot)
-		return NULL;
+    APTR slot;
+    if (ctrl->dma_pcie)
+    {
+        span->link.pci = pci_buffer_get(ctrl, length);
+        if (!span->link.pci)
+        {
+            return 0;
+        }
+        slot = span->link.pci->data;
+    }
+    else
+    {
+        slot = slab_alloc(&ctrl->bounce_link);
+        if (!slot)
+        {
+            return 0;
+        }
+    }
 
 	span->link.slot = slot;
 	span->link.offset = offset;
@@ -316,7 +613,7 @@ APTR xhci_dma_span_link_piece(struct xhci_ctrl *ctrl, struct xhci_dma_span *span
 	}
 	else
 		cache_pre_dma(slot, length, DMA_WriteToRAM);
-	return slot;
+    return span->link.pci ? span->link.pci->bus : (dma_addr_t)slot;
 }
 
 /* The bytes of a span's transfer there are to copy home: none for an OUT, at
@@ -382,7 +679,15 @@ void xhci_dma_span_unmap(struct xhci_ctrl *ctrl, struct xhci_dma_span *span, u32
 		break;
 	case XHCI_DMA_BOUNCE:
 		copy_piece_home(ctrl, span, span->bounce_buf, 0, span->length, delivered);
-		bounce_free(ctrl, span->bounce_buf, span->bounce_pool);
+        if (span->pci)
+        {
+            pci_buffer_put(ctrl, span->pci);
+            span->pci = NULL;
+        }
+        else
+        {
+            bounce_free(ctrl, span->bounce_buf, span->bounce_pool);
+        }
 		break;
 	case XHCI_DMA_SPLIT:
 		if (delivered)
@@ -399,7 +704,15 @@ void xhci_dma_span_unmap(struct xhci_ctrl *ctrl, struct xhci_dma_span *span, u32
 	if (span->link.slot)
 	{
 		copy_piece_home(ctrl, span, span->link.slot, span->link.offset, span->link.length, delivered);
-		slab_free(&ctrl->bounce_link, span->link.slot);
+        if (span->link.pci)
+        {
+            pci_buffer_put(ctrl, span->link.pci);
+            span->link.pci = NULL;
+        }
+        else
+        {
+            slab_free(&ctrl->bounce_link, span->link.slot);
+        }
 		span->link.slot = NULL;
 	}
 	span->bounce_buf = NULL;

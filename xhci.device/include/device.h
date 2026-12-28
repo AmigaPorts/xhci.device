@@ -25,7 +25,12 @@
  * because the Emu68 module window - devicetree.resource and friends, which live in
  * Emu68's own Z3 board ROM - only opens at `romboot` (-40); see pcie_private.h.
  * Only matters in a Kickstart ROM: RamLib ignores this field for a DEVS: copy. */
+#ifdef XHCI_PC_EARLY_HANDOFF
+/* PC ROM only. The PC PCI library starts at 101, sata.device at 20. */
+#define DEVICE_PRIORITY 21
+#else
 #define DEVICE_PRIORITY (-42)
+#endif
 
 #define COMMAND_PROCESSED 1
 #define COMMAND_SCHEDULED 0
@@ -81,6 +86,9 @@ struct XHCIDevice
 	volatile UWORD resetPendingUnits;  /* units still to halt; the last one reports done */
 
 	struct MinList units;
+#ifdef XHCI_PC_EARLY_HANDOFF
+    struct XHCIPciClaim *claims;
+#endif
 };
 
 /* Ctrl-Amiga-Amiga drain of one unit (XHCIUnit.reset_phase). */
@@ -99,6 +107,11 @@ LONG abortIO(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));
 
 /* Lazy-open bcmpcie.library (v2+) on first PCIe unit access */
 s32 xhci_open_pcie_library(struct XHCIDevice *base);
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+s32 xhci_prepare_firmware_controllers(struct XHCIDevice *device);
+BOOL xhci_release_firmware_claims(struct XHCIDevice *device);
+#endif
 
 /* Unit interface */
 s32 UnitTaskStart(struct XHCIUnit *unit);

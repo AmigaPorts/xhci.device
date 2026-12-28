@@ -5,6 +5,7 @@
 
 struct xhci_xfer;
 struct xhci_ctrl;
+struct usb_device;
 
 #include <types.h>
 #include <bits.h>
@@ -27,6 +28,7 @@ struct xhci_container_ctx
 
 	u32 size;
 	u8 *bytes;
+    dma_addr_t bus;
 };
 
 /**
@@ -226,7 +228,7 @@ struct xhci_input_control_ctx
 	__le32 rsvd2[6];
 };
 
-struct xhci_container_ctx *xhci_alloc_container_ctx(struct xhci_ctrl *ctrl, u32 type);
+struct xhci_container_ctx *xhci_alloc_container_ctx(struct usb_device *udev, u32 type);
 void xhci_free_container_ctx(struct xhci_ctrl *ctrl, struct xhci_container_ctx *ctx);
 
 u32 xhci_get_hardware_address(struct usb_device *udev);

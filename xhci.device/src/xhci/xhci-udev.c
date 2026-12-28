@@ -57,7 +57,7 @@ static struct usb_device *xhci_udev_alloc_common(struct xhci_ctrl *ctrl)
     udev->sysBase = ctrl->sysBase;
 
     /* Allocate the (output) device context that will be used in the HC. */
-    udev->out_ctx = xhci_alloc_container_ctx(ctrl, XHCI_CTX_TYPE_DEVICE);
+    udev->out_ctx = xhci_alloc_container_ctx(udev, XHCI_CTX_TYPE_DEVICE);
     if (!udev->out_ctx)
     {
         Kprintf("Failed to allocate out context\n");
@@ -67,7 +67,7 @@ static struct usb_device *xhci_udev_alloc_common(struct xhci_ctrl *ctrl)
              (ULONG)udev->out_ctx->bytes, (ULONG)udev->out_ctx->size);
 
     /* Allocate the (input) device context for address device command */
-    udev->in_ctx = xhci_alloc_container_ctx(ctrl, XHCI_CTX_TYPE_INPUT);
+    udev->in_ctx = xhci_alloc_container_ctx(udev, XHCI_CTX_TYPE_INPUT);
     if (!udev->in_ctx)
     {
         Kprintf("Failed to allocate in context\n");
@@ -76,7 +76,7 @@ static struct usb_device *xhci_udev_alloc_common(struct xhci_ctrl *ctrl)
     KprintfT("in_ctx bytes=%lx size=%lu\n",
              (ULONG)udev->in_ctx->bytes, (ULONG)udev->in_ctx->size);
 
-    udev->toggle_in_ctx = xhci_alloc_container_ctx(ctrl, XHCI_CTX_TYPE_INPUT);
+    udev->toggle_in_ctx = xhci_alloc_container_ctx(udev, XHCI_CTX_TYPE_INPUT);
     if (!udev->toggle_in_ctx)
     {
         Kprintf("Failed to allocate toggle-reset in context\n");
@@ -155,8 +155,12 @@ void xhci_udev_free(struct usb_device *udev)
     if (udev->out_ctx)
         xhci_free_container_ctx(udev->controller, udev->out_ctx);
 
-    ctrl->dcbaa->dev_context_ptrs[udev->slot_id] = 0;
-    ctrl->devices_by_slot_id[udev->slot_id] = NULL;
+    /* Entry zero belongs to the scratchpads, including on Enable Slot failure. */
+    if (udev->slot_id)
+    {
+        ctrl->dcbaa->dev_context_ptrs[udev->slot_id] = 0;
+        ctrl->devices_by_slot_id[udev->slot_id] = NULL;
+    }
     pool_free(ctrl->metaPool, udev);
 }
 

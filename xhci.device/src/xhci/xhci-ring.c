@@ -43,8 +43,14 @@
 static void xhci_segment_free(struct xhci_ctrl *ctrl, struct xhci_segment *seg)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
-	if (seg->trbs)
+    if (ctrl->dma_pcie)
+    {
+        xhci_dma_object_free(ctrl, seg->trbs);
+    }
+    else if (seg->trbs)
+    {
 		slab_free(&ctrl->seg_slab, seg->trbs);
+    }
 	seg->trbs = NULL;
 
 	pool_free(ctrl->metaPool, seg);
@@ -66,8 +72,14 @@ void xhci_ring_free(struct xhci_ctrl *ctrl, struct xhci_ring *ring)
 	}
 
 	struct xhci_segment *first_seg = ring->first_seg;
+    if (!first_seg)
+    {
+        pool_free(ctrl->metaPool, ring);
+        return;
+    }
+
 	struct xhci_segment *seg = first_seg->next;
-	while (seg != first_seg)
+    while (seg && seg != first_seg)
 	{
 		struct xhci_segment *next = seg->next;
 		xhci_segment_free(ctrl, seg);
@@ -98,7 +110,7 @@ static void xhci_link_segments(struct xhci_segment *prev,
 	if (link_trbs)
 	{
 		prev->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-			le64((dma_addr_t)next->trbs);
+            le64(next->bus);
 
 		/*
 		 * Set the last TRB in the segment to
@@ -144,10 +156,10 @@ static void xhci_initialize_ring_info(struct xhci_ring *ring)
  * Section 4.11.1.1:
  * "All components of all Command and Transfer TRBs shall be initialized to '0'"
  *
- * @param	align alignment requirement for the segment backing store
+ * @param owner device for transfer rings, NULL for controller rings
  * Return: pointer to the newly allocated SEGMENT
  */
-static struct xhci_segment *xhci_segment_alloc(struct xhci_ctrl *ctrl)
+static struct xhci_segment *xhci_segment_alloc(struct xhci_ctrl *ctrl, struct usb_device *owner)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
 	struct xhci_segment *seg = pool_zalloc(ctrl->metaPool, sizeof(struct xhci_segment));
@@ -158,12 +170,20 @@ static struct xhci_segment *xhci_segment_alloc(struct xhci_ctrl *ctrl)
 		return NULL;
 	}
 
-	/* Segments come from a per-controller slab whose slots are seg_size-sized and
-	 * seg_size-aligned (4096, or 8192 under XHCI_QUIRK_TRB_OVERFETCH), so each slot is
-	 * boundary-safe (never crosses a 64 KB page) by construction.  Ring math still uses
-	 * SEGMENT_SIZE; the doubled slot under the quirk just gives the VL805 owned,
-	 * harmless memory to prefetch. */
-	seg->trbs = slab_zalloc(&ctrl->seg_slab);
+    /* Each segment is aligned to its size on the bus, so it fits within
+     * a 64 KiB boundary. The overfetch quirk doubles the allocation for
+     * VL805 prefetch while ring math still uses SEGMENT_SIZE. */
+    if (ctrl->dma_pcie)
+    {
+        const u32 size = ctrl->seg_slab.obj_size;
+        seg->trbs = xhci_dma_object_alloc(ctrl, owner, size, size, &seg->bus);
+    }
+    else
+    {
+        seg->trbs = slab_zalloc(&ctrl->seg_slab);
+        seg->bus = (dma_addr_t)seg->trbs;
+    }
+
 	if (!seg->trbs)
 	{
 		pool_free(ctrl->metaPool, seg);
@@ -204,7 +224,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 	struct xhci_segment *new_first = NULL, *new_last = NULL, *prev = NULL;
 	for (u32 i = 0; i < num_new_segs; ++i)
 	{
-		struct xhci_segment *seg = xhci_segment_alloc(ctrl);
+        struct xhci_segment *seg = xhci_segment_alloc(ctrl, ring->owner);
 		if (!seg)
 		{
 			/* Free already-allocated segments via the ->next chain */
@@ -274,7 +294,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 
 	/* Step 3 */
 	ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-		le64((dma_addr_t)new_first->trbs);
+        le64(new_first->bus);
 	cache_pre_dma(&ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 
 	/* Step 4 */
@@ -292,6 +312,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
  * See section 4.9.2 and figures 15 and 16 of XHCI spec rev1.0.
  *
  * @param ctrl	pointer to the xhci controller
+ * @param owner device for transfer rings, NULL for controller rings
  * @param num_segs	number of segments in the ring
  * @param link_trbs	flag to indicate whether to link the trbs or NOT
  * @param is_event_ring	flag to indicate whether this ring is an event ring or not, which affects how we determine the last TRB in a segment
@@ -299,7 +320,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
  * @param maxpacketsize maximum packet size for the endpoint, unused for event rings
  * Return: pointer to the newly created RING
  */
-struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
+struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, struct usb_device *owner, u32 num_segs,
 								  BOOL link_trbs, BOOL is_event_ring, u8 ep_index, u32 max_packet_size)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
@@ -313,6 +334,7 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 		return NULL;
 	}
 	ring->sysBase = ctrl->sysBase;
+    ring->owner = owner;
 	ring->num_segs = num_segs;
 	ring->is_event_ring = is_event_ring;
 	ring->ep_index = ep_index;
@@ -320,7 +342,7 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 	if (remaining == 0)
 		return ring;
 
-	ring->first_seg = xhci_segment_alloc(ctrl);
+    ring->first_seg = xhci_segment_alloc(ctrl, owner);
 	if (!ring->first_seg)
 	{
 		Kprintf("xhci_segment_alloc failed\n");
@@ -335,7 +357,7 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 	{
 		struct xhci_segment *next;
 
-		next = xhci_segment_alloc(ctrl);
+        next = xhci_segment_alloc(ctrl, owner);
 		if (!next)
 		{
 			Kprintf("xhci_segment_alloc failed\n");
@@ -372,7 +394,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 		 val++)
 	{
 		struct xhci_erst_entry *entry = &erst->entries[val];
-		entry->seg_addr = le64((dma_addr_t)seg->trbs);
+        entry->seg_addr = le64(seg->bus);
 		entry->seg_size = le32(TRBS_PER_SEGMENT);
 		entry->rsvd = 0;
 		seg = seg->next;
@@ -381,7 +403,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 
 	/* Update HC event ring dequeue pointer */
 	xhci_writeq(&ir_set->erst_dequeue,
-				(u64)(uintptr_t)ring->dequeue & (u64)~ERST_PTR_MASK);
+                (u64)segment_bus(ring->deq_seg, ring->dequeue) & (u64)~ERST_PTR_MASK);
 
 	/* set ERST count with the number of entries in the segment table */
 	val = mmio_read32(&ir_set->erst_size);
@@ -392,7 +414,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 	/* this is the event ring segment table pointer */
 	u64 val_64 = xhci_readq(&ir_set->erst_base);
 	val_64 &= ERST_PTR_MASK;
-	val_64 |= ((dma_addr_t)erst->entries & ~ERST_PTR_MASK);
+    val_64 |= (erst->bus & ~ERST_PTR_MASK);
 
 	xhci_writeq(&ir_set->erst_base, val_64);
 }
@@ -467,7 +489,13 @@ void xhci_ring_consume_event(struct xhci_ctrl *ctrl)
  * one per event. */
 void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
 {
-	xhci_intr_ack_events(ctrl->ir_set, (dma_addr_t)ctrl->event_ring->dequeue);
+    struct xhci_ring *ring = ctrl->event_ring;
+    xhci_intr_ack_events(ctrl->ir_set, segment_bus(ring->deq_seg, ring->dequeue));
+}
+
+dma_addr_t xhci_ring_trb_cpu(struct xhci_ring *ring, u64 address)
+{
+    return segment_cpu(ring->first_seg, address);
 }
 
 /* Dequeue-pointer value (with DCS in bit 0) for Set TR Dequeue, taken from the
@@ -492,7 +520,7 @@ u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring)
 		deq = seg->trbs;
 	}
 
-	return (u32)deq | cycle;
+    return segment_bus(seg, deq) | cycle;
 }
 
 u32 xhci_ring_get_deq_ptr_for_trb(struct xhci_ring *ring, dma_addr_t trb_addr)
@@ -502,8 +530,18 @@ u32 xhci_ring_get_deq_ptr_for_trb(struct xhci_ring *ring, dma_addr_t trb_addr)
 		return 0;
 
 	union xhci_trb *trb = (union xhci_trb *)(uintptr_t)trb_addr;
-	cache_post_dma(trb, sizeof(*trb), 0);
-	return trb_addr | (le32(trb->generic.field[3]) & TRB_CYCLE);
+    struct xhci_segment *seg = ring->first_seg;
+    do
+    {
+        if (trb_addr - (dma_addr_t)seg->trbs < SEGMENT_SIZE)
+        {
+            cache_post_dma(trb, sizeof(*trb), 0);
+            return segment_bus(seg, trb) | (le32(trb->generic.field[3]) & TRB_CYCLE);
+        }
+        seg = seg->next;
+    } while (seg != ring->first_seg);
+
+    return 0;
 }
 
 void xhci_ring_patch_trbs_to_noop(struct xhci_ring *ring, dma_addr_t *trb_addrs, u32 trb_count, u32 start_index)
@@ -584,12 +622,12 @@ void xhci_ring_set_stream_id(struct xhci_ring *ring, u16 stream_id)
 	ring->stream_id = stream_id;
 }
 
-void xhci_ring_set_td_list(struct xhci_ring *ring, struct TransferDescriptorList *td_list)
+void xhci_ring_set_td_list(struct xhci_ring *ring, struct xhci_td_list *td_list)
 {
 	ring->td_list = td_list;
 }
 
-struct TransferDescriptorList *xhci_ring_get_td_list(struct xhci_ring *ring)
+struct xhci_td_list *xhci_ring_get_td_list(struct xhci_ring *ring)
 {
 	return ring->td_list;
 }

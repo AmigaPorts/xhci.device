@@ -27,6 +27,36 @@
 
 struct xhci_ctrl;
 struct xhci_xfer;
+struct usb_device;
+
+/* PC DMA storage. Only the aligned subrange is submitted to the device.
+ * The original allocation and size are needed for the board release call. */
+struct xhci_pci_buffer
+{
+    struct xhci_pci_buffer *next;
+    APTR allocation;
+    UBYTE *data;
+    dma_addr_t bus;
+    u32 capacity;
+    enum
+    {
+        PCI_BUFFER_ACTIVE,
+        PCI_BUFFER_IDLE,
+        PCI_BUFFER_HELD,
+        PCI_BUFFER_OBJECT,
+        PCI_BUFFER_WAIT_SLOT
+    } state;
+    u32 submitted_slot;
+    u32 allocation_size;
+    struct usb_device *owner;
+};
+
+APTR xhci_dma_object_alloc(struct xhci_ctrl *ctrl, struct usb_device *owner,
+                           u32 size, u32 align, dma_addr_t *bus);
+void xhci_dma_object_free(struct xhci_ctrl *ctrl, APTR ptr);
+void xhci_dma_hold_slot(struct xhci_ctrl *ctrl, u32 slot, struct usb_device *owner);
+void xhci_dma_slot_disabled(struct xhci_ctrl *ctrl, u32 slot);
+void xhci_dma_shutdown(struct xhci_ctrl *ctrl, BOOL reset_ok);
 
 /* ---- Spans ---------------------------------------------------------------- */
 
@@ -74,6 +104,7 @@ struct xhci_dma_span
 
 	/* BOUNCE: the whole payload's buffer; SPLIT: the edge slot; else NULL */
 	APTR bounce_buf;
+    struct xhci_pci_buffer *pci;
 	enum xhci_bounce_pool bounce_pool;
 
 	/* SPLIT: the partial lines before and after the line-aligned middle,
@@ -84,11 +115,30 @@ struct xhci_dma_span
 	/* The link piece (xhci_dma_span_link_piece()); slot NULL = none. */
 	struct
 	{
-		APTR slot;	/* a bounce_link slot, held until unmap */
+        APTR slot;
+        struct xhci_pci_buffer *pci;
 		u32 offset; /* where the piece sits in the transfer */
 		u16 length;
 	} link;
 };
+
+/* Tag only buffers handed to hardware. A prepared or requeued request can
+ * still be cancelled without waiting for a slot disable. */
+static inline void xhci_dma_span_submit(const struct xhci_dma_span *span, u32 slot)
+{
+    if (span->pci)
+    {
+        span->pci->submitted_slot = slot;
+        if (span->link.pci)
+        {
+            span->link.pci->submitted_slot = slot;
+        }
+    }
+}
+
+/* Failed recovery can retire the software request before the hardware
+ * stops. Only submitted pieces must wait for a successful Disable Slot. */
+void xhci_dma_span_wait_slot(const struct xhci_dma_span *span);
 
 /* One contiguous DMA range of a span, as TRBs address it (TRB emission cuts it
  * further at 64 KB boundaries). */
@@ -125,9 +175,9 @@ BOOL xhci_dma_span_map(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
 u32 xhci_dma_span_extents(const struct xhci_dma_span *span, struct xhci_dma_extent *extents);
 
 /* TD emission: send length bytes at offset of the transfer through a link slot
- * of the span's own.  Returns the slot for the TRB to address, or NULL: the
+ * of the span's own.  Returns its bus address, or zero if the
  * span has one already, or there is none to be had. */
-APTR xhci_dma_span_link_piece(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
+dma_addr_t xhci_dma_span_link_piece(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
 							  u32 offset, u32 length);
 
 /* After the DMA, or instead of it: copy the delivered bytes of an IN home

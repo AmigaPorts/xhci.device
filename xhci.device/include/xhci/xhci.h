@@ -32,6 +32,7 @@
 #include <perf.h>
 #include <slab.h>
 #include <dma_mem.h>
+#include <xhci/xhci-dma.h>
 #include <drv_timer.h>
 #include <devices/usbhcd_context.h>
 
@@ -95,6 +96,7 @@ struct xhci_erst_entry
 struct xhci_erst
 {
 	struct xhci_erst_entry *entries;
+    dma_addr_t bus;
 	u32 num_entries;
 	/* Num entries the ERST can contain */
 	u32 erst_size;
@@ -114,11 +116,15 @@ struct xhci_scratchpad
 
 #define CTX_SIZE(_hcc) (HCC_64BYTE_CONTEXT(_hcc) ? 64 : 32)
 
-/* Controller quirks: set once at probe from the PCI identity (the onboard
- * BCM2711 controller needs none), checked as a bitmask.  Only bits with an
- * implementation behind them are defined. */
-#define XHCI_QUIRK_TRB_OVERFETCH BIT(0) /* VL805: HC prefetches past segment end; pad ring segment allocations */
-#define XHCI_QUIRK_SS_BULK_OUT   BIT(1) /* VL805: SS bulk OUT bursts corrupt for mass-storage behind a hub */
+/* Controller quirks: set once at probe from the PCI identity, or for the
+ * onboard BCM2711 controller (no PCI identity), checked as a bitmask.  Only
+ * bits with an implementation behind them are defined. */
+#define XHCI_QUIRK_TRB_OVERFETCH   BIT(0) /* VL805: HC prefetches past segment end; pad ring segment allocations */
+#define XHCI_QUIRK_SS_BULK_OUT     BIT(1) /* VL805: SS bulk OUT bursts corrupt for mass-storage behind a hub */
+/* Onboard BCM2711: a USB2 port disabled through PORTSC.PED no longer detects
+ * attach or detach until its power is cycled, so port disables are ignored
+ * (Linux XHCI_BROKEN_PORT_PED). */
+#define XHCI_QUIRK_BROKEN_PORT_PED BIT(2)
 
 /* Perf slots (emu68-common <perf.h>), reported as [xhci] every ~2 s from the
  * unit-task tick (XHCI_PROF_REPORT_TICKS).  Order must match
@@ -134,8 +140,18 @@ enum XhciProfSlot
 	XP_DMA_SPLIT,   /* an IN mapped as a split (count: the time is the decision's) */
 	XP_LINK_CUT,    /* a TRB before a Link TRB shortened to a packet boundary */
 	XP_LINK_PIECE, /* a TRB before a Link TRB sent through a link slot */
+	/* Sampled (one transfer event in XHCI_PROF_SAMPLE_STRIDE): the RT-ISO
+	 * path, which runs once per packet.  Each one nests in the one above it. */
+	XP_XFER_EVENT,  /* one transfer event's whole handling */
+	XP_RT_DONE,     /* an RT-ISO done hook (OUT), or both IN hooks and the copy between */
+	XP_RT_SCHED,    /* the RT-ISO refill pass after the event */
+	XP_RT_OUT_REQ,  /* the OUT request hook (a class's mix pass may run inside it) */
+	XP_RT_SUBMIT,   /* xhci_submit_rt_td(): map, reserve, emit, track, doorbell */
 	XP_SLOT_COUNT
 };
+
+/* Bounds of the OUT request hook's histogram, in µs */
+#define XHCI_RT_REQ_HIST_BOUNDS 12
 
 struct xhci_ctrl
 {
@@ -235,6 +251,20 @@ struct xhci_ctrl
 	struct lock_prof lockProf; /* xfer_lock wait/hold (outermost only) */
 	u32 profTicks;             /* tick divider for the report cadence */
 	u32 irq_t0;                /* ISR timestamp feeding XP_IRQ_TO_TASK */
+	u32 prof_countdown;        /* transfer events until the next sampled one */
+	BOOL prof_sample;          /* TRUE while a sampled transfer event is handled */
+	u32 rtReqHistBuckets[XHCI_RT_REQ_HIST_BOUNDS + 1];
+	struct perf_hist rtReqHist; /* the sampled OUT request hooks' times */
+
+    /* PC DMA allocations, protected by xfer_lock. The device owns the library. */
+    struct Library *dma_pcie;
+    struct xhci_pci_buffer *pci_buffers;
+    u32 idle_pci_pages;
+#ifdef XHCI_PC_EARLY_HANDOFF
+    struct XHCIUnit *reset_unit;
+    BOOL *claim_blocked;
+    volatile u8 *legacy;
+#endif
 };
 
 /* DMA cache maintenance comes straight from emu68-common's cache_ops.h
@@ -261,7 +291,8 @@ static inline void xhci_td_trb_addrs_free(struct xhci_ctrl *ctrl, dma_addr_t *tr
 		pool_free(ctrl->metaPool, trb_addrs);
 }
 
-static inline void *xhci_malloc_page_bounded(struct xhci_ctrl *ctrl, u32 size, u32 align)
+static inline void *xhci_malloc_page_bounded(struct xhci_ctrl *ctrl, struct usb_device *owner,
+                                             u32 size, u32 align, dma_addr_t *bus)
 {
 	/* A block aligned to round_up_pow2(size) cannot cross any power-of-two boundary
 	 * >= size (it nests inside one self-aligned slot, and that slot divides the coarser
@@ -273,7 +304,7 @@ static inline void *xhci_malloc_page_bounded(struct xhci_ctrl *ctrl, u32 size, u
 	if (eff < align)
 		eff = align;
 
-	void *ptr = dma_zalloc(ctrl->dmaPool, eff, size);
+    void *ptr = xhci_dma_object_alloc(ctrl, owner, size, eff, bus);
 	if (ptr)
 		cache_pre_dma(ptr, size, 0);
 	return ptr;
@@ -307,6 +338,12 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
  * @ctrl:	Controller
  */
 void xhci_reset_quiesce(struct xhci_ctrl *ctrl);
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+s32 xhci_stop_firmware(struct xhci_hcor *hcor, volatile u8 *legacy,
+                       struct Library *pcielibBase, struct pci_dev *pd, BOOL *blocked);
+BOOL xhci_quiesce_interrupts(struct XHCIUnit *unit);
+#endif
 
 /* Sleep on the unit task's persistent sleep timer with the transfer-plane
  * lock RELEASED.  Unit task only, holding xfer_lock exactly once (the port

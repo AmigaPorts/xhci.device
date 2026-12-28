@@ -22,6 +22,12 @@
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <exec/memory.h>
+#define BCMPCIE_BASE_NAME pcielibBase
+#include <proto/bcmpcie.h>
+#include <libraries/pci_constants.h>
+#ifdef XHCI_PC_EARLY_HANDOFF
+#include <device.h>
+#endif
 
 #include <debug.h>
 #include <errors.h>
@@ -32,6 +38,8 @@
 
 #include <config.h>
 #include <xhci/xhci.h>
+#include <xhci/xhci-handoff.h>
+#include <xhci/xhci-dma.h>
 #include <xhci/xhci-xfer.h>
 #include <xhci/xhci-td.h>
 #include <xhci/xhci-root-hub.h>
@@ -61,6 +69,16 @@ static const char *const xhci_perf_names[XP_SLOT_COUNT] = {
 	[XP_DMA_SPLIT] = "dma_split",
 	[XP_LINK_CUT] = "link_cut",
 	[XP_LINK_PIECE] = "link_piece",
+	[XP_XFER_EVENT] = "xfer_event",
+	[XP_RT_DONE] = "rt_done",
+	[XP_RT_SCHED] = "rt_sched",
+	[XP_RT_OUT_REQ] = "rt_out_req",
+	[XP_RT_SUBMIT] = "rt_submit",
+};
+
+/* rt_out_req's histogram bounds, µs: the hook alone, then a mix pass in it */
+static const u32 xhci_rt_req_hist_bounds[XHCI_RT_REQ_HIST_BOUNDS] = {
+	1, 2, 3, 5, 8, 12, 20, 40, 80, 160, 320, 640,
 };
 
 static u32 xhci_get_page_size(struct xhci_ctrl *ctrl)
@@ -99,15 +117,20 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 		goto fail_sp;
 	ctrl->scratchpad = scratchpad;
 
-	scratchpad->sp_array = xhci_malloc_page_bounded(ctrl, num_sp * sizeof(u64), XHCI_ALIGNMENT);
+    dma_addr_t array_bus;
+    scratchpad->sp_array = xhci_malloc_page_bounded(ctrl, NULL, num_sp * sizeof(u64),
+                                                    XHCI_ALIGNMENT, &array_bus);
 	if (!scratchpad->sp_array)
 		goto fail_sp2;
 
-	ctrl->dcbaa->dev_context_ptrs[0] = le64(scratchpad->sp_array);
-	cache_pre_dma(&ctrl->dcbaa->dev_context_ptrs[0], sizeof(ctrl->dcbaa->dev_context_ptrs[0]), DMA_ReadFromRAM);
-
 	const u32 page_size = ctrl->page_size;
-	void *buf = dma_zalloc(ctrl->dmaPool, page_size, num_sp * page_size);
+    if (num_sp > 0xffffffffU / page_size)
+    {
+        goto fail_sp3;
+    }
+
+    dma_addr_t page_bus;
+    void *buf = xhci_dma_object_alloc(ctrl, NULL, num_sp * page_size, page_size, &page_bus);
 	if (!buf)
 		goto fail_sp3;
 	/* MUST stay clean+invalidate (flags 0): scratchpad pages are xHC-owned
@@ -117,15 +140,16 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	scratchpad->scratchpad = buf;
 	for (u32 i = 0; i < num_sp; i++)
 	{
-		scratchpad->sp_array[i] = le64(scratchpad->scratchpad + (i * page_size));
-		buf += page_size;
+        scratchpad->sp_array[i] = le64(page_bus + i * page_size);
 	}
 
 	cache_pre_dma(scratchpad->sp_array, sizeof(u64) * num_sp, DMA_ReadFromRAM);
+    ctrl->dcbaa->dev_context_ptrs[0] = le64(array_bus);
+    cache_pre_dma(&ctrl->dcbaa->dev_context_ptrs[0], sizeof(u64), DMA_ReadFromRAM);
 	return 0;
 
 fail_sp3:
-	dma_free(ctrl->dmaPool, scratchpad->sp_array);
+    xhci_dma_object_free(ctrl, scratchpad->sp_array);
 
 fail_sp2:
 	pool_free(ctrl->metaPool, scratchpad);
@@ -149,10 +173,77 @@ static void xhci_scratchpad_free(struct xhci_ctrl *ctrl)
 
 	ctrl->dcbaa->dev_context_ptrs[0] = 0;
 
-	dma_free(ctrl->dmaPool, ctrl->scratchpad->scratchpad);
-	dma_free(ctrl->dmaPool, ctrl->scratchpad->sp_array);
+    xhci_dma_object_free(ctrl, ctrl->scratchpad->scratchpad);
+    xhci_dma_object_free(ctrl, ctrl->scratchpad->sp_array);
 	pool_free(ctrl->metaPool, ctrl->scratchpad);
 	ctrl->scratchpad = NULL;
+}
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+static s32 xhci_check_stopped(struct xhci_hcor *hcor, volatile u8 *legacy)
+{
+    u32 command = mmio_read32(&hcor->or_usbcmd);
+    u32 status = mmio_read32(&hcor->or_usbsts);
+    if ((command & (CMD_RUN | CMD_RESET_USB)) || (status & (STS_CNR | STS_HALT)) != STS_HALT)
+    {
+        return -EIO;
+    }
+
+    return xhci_check_handoff(legacy);
+}
+
+/* Once a check fails, the error path must not issue another controller
+ * reset even if firmware changes the semaphores back during cleanup. */
+static s32 xhci_check_controller(struct xhci_ctrl *ctrl, BOOL stopped)
+{
+    if (!ctrl->dma_pcie)
+    {
+        return 0;
+    }
+    if (*ctrl->claim_blocked)
+    {
+        return -EIO;
+    }
+
+    s32 result = stopped ? xhci_check_stopped(ctrl->hcor, ctrl->legacy)
+                         : xhci_check_handoff(ctrl->legacy);
+    if (result)
+    {
+        *ctrl->claim_blocked = TRUE;
+    }
+    return result;
+}
+#endif
+
+static s32 xhci_enable_master(struct xhci_ctrl *ctrl)
+{
+#ifdef XHCI_PC_EARLY_HANDOFF
+    s32 result = xhci_check_controller(ctrl, TRUE);
+    if (result)
+    {
+        return result;
+    }
+#endif
+
+    struct Library *pcielibBase = ctrl->dma_pcie;
+    if (!pci_set_master(ctrl->pci_dev))
+    {
+        return -EIO;
+    }
+
+    const UWORD command = pci_read_config_word(PCI_COMMAND, ctrl->pci_dev);
+    const UWORD required = PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY;
+    if (command == 0xffffU || (command & required) != required)
+    {
+        return -EIO;
+    }
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+    /* The PCI operation may take time. Recheck before publishing DCBAAP. */
+    return xhci_check_controller(ctrl, TRUE);
+#else
+    return 0;
+#endif
 }
 
 /**
@@ -170,20 +261,32 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	uint32_t val;
 
 	/* DCBAA initialization */
-	ctrl->dcbaa = xhci_malloc_page_bounded(ctrl, sizeof(struct xhci_device_context_array), XHCI_ALIGNMENT);
+    dma_addr_t dcbaa_bus;
+    ctrl->dcbaa = xhci_malloc_page_bounded(ctrl, NULL, sizeof(*ctrl->dcbaa), XHCI_ALIGNMENT, &dcbaa_bus);
 	if (ctrl->dcbaa == NULL)
 	{
 		Kprintf("unable to allocate DCBA\n");
 		return -ENOMEM;
 	}
 
+    /* Reset has retired the firmware rings. The xHC can fetch its event
+     * segment table as soon as ERSTBA is programmed, even before Run. */
+    if (ctrl->dma_pcie)
+    {
+        s32 result = xhci_enable_master(ctrl);
+        if (result)
+        {
+            return result;
+        }
+    }
+
 	/* Set the pointer in DCBAA register */
-	xhci_writeq(&hcor->or_dcbaap, (dma_addr_t)ctrl->dcbaa);
+    xhci_writeq(&hcor->or_dcbaap, dcbaa_bus);
 
 	/* Command ring control pointer register initialization.  This and the
 	 * allocations below leak nothing on failure: xhci_register's err_pool
 	 * unwind deletes the DMA and meta pools wholesale. */
-	ctrl->cmd_ring = xhci_ring_alloc(ctrl, 1, TRUE, FALSE, 0, 0);
+    ctrl->cmd_ring = xhci_ring_alloc(ctrl, NULL, 1, TRUE, FALSE, 0, 0);
 	if (!ctrl->cmd_ring)
 	{
 		Kprintf("unable to allocate command ring\n");
@@ -230,7 +333,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	 * no event at all, not even the first command's completion.  Aligned to
 	 * its own size, the table never crosses a page. */
 	const u32 erst_bytes = sizeof(struct xhci_erst_entry) * event_ring_segs;
-	ctrl->erst.entries = xhci_malloc_page_bounded(ctrl, erst_bytes, XHCI_ALIGNMENT);
+    ctrl->erst.entries = xhci_malloc_page_bounded(ctrl, NULL, erst_bytes, XHCI_ALIGNMENT, &ctrl->erst.bus);
 	if (!ctrl->erst.entries)
 	{
 		Kprintf("unable to allocate ERST entries\n");
@@ -238,7 +341,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Event ring does not maintain link TRB */
-	ctrl->event_ring = xhci_ring_alloc(ctrl, event_ring_segs, FALSE, TRUE, 0, 0);
+    ctrl->event_ring = xhci_ring_alloc(ctrl, NULL, event_ring_segs, FALSE, TRUE, 0, 0);
 	if (!ctrl->event_ring)
 	{
 		Kprintf("unable to allocate event ring\n");
@@ -272,8 +375,8 @@ static void xhci_cleanup(struct xhci_ctrl *ctrl)
 	xhci_ring_free(ctrl, ctrl->event_ring);
 	xhci_ring_free(ctrl, ctrl->cmd_ring);
 	xhci_scratchpad_free(ctrl);
-	dma_free(ctrl->dmaPool, ctrl->erst.entries);
-	dma_free(ctrl->dmaPool, ctrl->dcbaa);
+    xhci_dma_object_free(ctrl, ctrl->erst.entries);
+    xhci_dma_object_free(ctrl, ctrl->dcbaa);
 }
 
 /* Register handshake over mmio_poll_timeout: 0 on match, -ENODEV when the
@@ -289,29 +392,42 @@ static s32 handshake(volatile u32 *ptr, u32 mask, u32 done, u32 usec)
 /**
  * Set the run bit and wait for the host to be running.
  *
- * @param hcor	pointer to host controller operation registers
+ * @param ctrl  controller being started
  * Return: status of the Handshake
  */
-static s32 xhci_start(struct xhci_hcor *hcor)
+static s32 xhci_start(struct xhci_ctrl *ctrl)
 {
-	Kprintf("Starting the controller\n");
-	u32 temp = mmio_read32(&hcor->or_usbcmd);
-	temp |= (CMD_RUN);
-	mmio_write32(temp, &hcor->or_usbcmd);
+    struct xhci_hcor *hcor = ctrl->hcor;
+    s32 ret;
 
-	/*
-	 * Wait for the HCHalted Status bit to be 0 to indicate the host is
-	 * running.
-	 */
-	s32 ret = handshake(&hcor->or_usbsts, STS_HALT, 0, XHCI_MAX_HALT_USEC);
-	if (ret)
-		Kprintf("Host took too long to start, waited %lu microseconds.\n", XHCI_MAX_HALT_USEC);
-	return ret;
+#ifdef XHCI_PC_EARLY_HANDOFF
+    ret = xhci_check_controller(ctrl, TRUE);
+    if (ret)
+    {
+        return ret;
+    }
+#endif
+
+    Kprintf("Starting the controller\n");
+    u32 temp = mmio_read32(&hcor->or_usbcmd);
+    mmio_write32(temp | CMD_RUN, &hcor->or_usbcmd);
+
+    ret = handshake(&hcor->or_usbsts, STS_HALT, 0, XHCI_MAX_HALT_USEC);
+    if (ret)
+    {
+        Kprintf("Host took too long to start, waited %lu microseconds.\n", XHCI_MAX_HALT_USEC);
+        return ret;
+    }
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+    return xhci_check_controller(ctrl, FALSE);
+#else
+    return 0;
+#endif
 }
 
 /**
- * Halt the XHCI Controller: clear Run/Stop and wait for HCHalted.  A halted
- * HC processes no TRBs and writes no events or MSIs — all DMA stops.
+ * Clear Run/Stop and wait for HCHalted. The HC retains its slots and rings.
  *
  * @param hcor	pointer to host controller operation registers
  * Return: 0 when halted, < 0 on handshake timeout
@@ -330,6 +446,103 @@ static s32 xhci_halt(struct xhci_hcor *hcor)
 	return handshake(&hcor->or_usbsts, STS_HALT, STS_HALT, XHCI_MAX_HALT_USEC);
 }
 
+static inline s32 xhci_reset_halted(struct xhci_hcor *hcor)
+{
+    KprintfT("// Reset the HC\n");
+    u32 cmd = mmio_read32(&hcor->or_usbcmd);
+    mmio_write32(cmd | CMD_RESET_USB, &hcor->or_usbcmd);
+
+    s32 ret = handshake(&hcor->or_usbcmd, CMD_RESET_USB, 0, XHCI_MAX_RESET_USEC);
+    if (ret)
+    {
+        return ret;
+    }
+
+    /* Wait for Controller Not Ready to clear before further programming. */
+    return handshake(&hcor->or_usbsts, STS_CNR, 0, XHCI_MAX_RESET_USEC);
+}
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+static BOOL xhci_disable_master(struct Library *pcielibBase, struct pci_dev *pd)
+{
+    UWORD command = pci_read_config_word(PCI_COMMAND, pd);
+    if (command == 0xffffU || !(command & PCI_COMMAND_MEMORY))
+    {
+        return FALSE;
+    }
+
+    UWORD stopped = (UWORD)(command & ~PCI_COMMAND_MASTER);
+    pci_write_config_word(PCI_COMMAND, stopped, pd);
+    return pci_read_config_word(PCI_COMMAND, pd) == stopped;
+}
+
+/* Still attempt to disable mastering if reset timed out. In that case the
+ * controller may have outstanding work, so neither the claim nor its live
+ * allocations can be handed to another user. */
+static BOOL xhci_finish_stop(struct xhci_ctrl *ctrl, BOOL reset_ok)
+{
+    BOOL stopped = xhci_disable_master(ctrl->dma_pcie, ctrl->pci_dev);
+    if (!reset_ok || !stopped || xhci_check_controller(ctrl, TRUE))
+    {
+        *ctrl->claim_blocked = TRUE;
+    }
+    return !*ctrl->claim_blocked;
+}
+
+s32 xhci_stop_firmware(struct xhci_hcor *hcor, volatile u8 *legacy,
+                       struct Library *pcielibBase, struct pci_dev *pd, BOOL *blocked)
+{
+    u32 status = mmio_read32(&hcor->or_usbsts);
+    u32 command = mmio_read32(&hcor->or_usbcmd);
+
+    if ((status & STS_CNR) || (command & CMD_RESET_USB))
+    {
+        return -EBUSY;
+    }
+
+    s32 result = xhci_check_handoff(legacy);
+    if (!result)
+    {
+        result = xhci_halt(hcor);
+    }
+
+    if (!result)
+    {
+        result = xhci_check_stopped(hcor, legacy);
+    }
+    if (result)
+    {
+        return result;
+    }
+
+    if (!xhci_disable_master(pcielibBase, pd))
+    {
+        return -EIO;
+    }
+
+    result = xhci_check_stopped(hcor, legacy);
+    if (result || !(command & CMD_RUN))
+    {
+        return result;
+    }
+
+    /* Discard the running firmware's pending transfers before its rings
+     * can be reused. Leave controllers found idle alone until unit open. */
+    result = xhci_reset_halted(hcor);
+    if (!result)
+    {
+        result = xhci_check_stopped(hcor, legacy);
+    }
+    if (result)
+    {
+        *blocked = TRUE;
+    }
+    return result;
+}
+#endif
+
+static s32 xhci_reset(struct xhci_ctrl *ctrl);
+
 /*
  * xhci_reset_quiesce - stop all controller DMA without touching driver state.
  *
@@ -338,41 +551,84 @@ static s32 xhci_halt(struct xhci_hcor *hcor)
  */
 void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
 {
-	if (xhci_halt(ctrl->hcor) != 0)
-		Kprintf("xhci: HC did not halt for reset quiesce\n");
+#ifdef XHCI_PC_EARLY_HANDOFF
+    if (xhci_check_controller(ctrl, FALSE))
+    {
+        Kprintf("xhci: ownership lost before reset quiesce\n");
+        return;
+    }
+#endif
+    if (xhci_halt(ctrl->hcor) != 0)
+    {
+        Kprintf("xhci: HC did not halt for reset quiesce\n");
+        return;
+    }
+
+#ifdef XHCI_PC_EARLY_HANDOFF
+    /* ColdReboot preserves PCI configuration. The next PCI probe must
+     * see an idle function before it can size the BARs. PCI config calls
+     * can take a semaphore, so keep the interrupt path MMIO-only. */
+    if (ctrl->dma_pcie && reset_guard_can_wait(&ctrl->reset_unit->device->resetGuard) &&
+        !xhci_check_controller(ctrl, TRUE))
+    {
+        BOOL interrupts = xhci_quiesce_interrupts(ctrl->reset_unit);
+        BOOL master = xhci_disable_master(ctrl->dma_pcie, ctrl->pci_dev);
+
+        /* A halted controller still has its old event ring and slots.
+         * Discard them before the next OS session reuses that memory.
+         * The keyboard warning has its own drain and reset sequence. */
+        if (!interrupts || !master ||
+            (!ctrl->reset_unit->device->resetWarned && xhci_reset(ctrl)))
+        {
+            *ctrl->claim_blocked = TRUE;
+            Kprintf("xhci: PCI reset quiesce failed\n");
+        }
+    }
+#endif
 }
 
 /**
  * Resets the XHCI Controller
  *
- * @param hcor	pointer to host controller operation registers
+ * @param ctrl  controller being reset
  * Return: -EBUSY if XHCI Controller is not halted else status of handshake
  */
-static s32 xhci_reset(struct xhci_hcor *hcor)
+static s32 xhci_reset(struct xhci_ctrl *ctrl)
 {
-	u32 cmd;
+    struct xhci_hcor *hcor = ctrl->hcor;
+    s32 ret;
 
-	s32 ret = xhci_halt(hcor);
+#ifdef XHCI_PC_EARLY_HANDOFF
+    ret = xhci_check_controller(ctrl, FALSE);
+    if (ret)
+    {
+        return ret;
+    }
+#endif
+
+    ret = xhci_halt(hcor);
 	if (ret)
 	{
 		Kprintf("Host not halted after %lu microseconds.\n", XHCI_MAX_HALT_USEC);
 		return -EBUSY;
 	}
 
-	KprintfT("// Reset the HC\n");
-	cmd = mmio_read32(&hcor->or_usbcmd);
-	cmd |= CMD_RESET_USB;
-	mmio_write32(cmd, &hcor->or_usbcmd);
+#ifdef XHCI_PC_EARLY_HANDOFF
+    ret = xhci_check_controller(ctrl, TRUE);
+    if (ret)
+    {
+        return ret;
+    }
+#endif
 
-	ret = handshake(&hcor->or_usbcmd, CMD_RESET_USB, 0, XHCI_MAX_RESET_USEC);
-	if (ret)
-		return ret;
-
-	/*
-	 * xHCI cannot write to any doorbells or operational registers other
-	 * than status until the "Controller Not Ready" flag is cleared.
-	 */
-	return handshake(&hcor->or_usbsts, STS_CNR, 0, XHCI_MAX_RESET_USEC);
+    ret = xhci_reset_halted(hcor);
+#ifdef XHCI_PC_EARLY_HANDOFF
+    if (!ret)
+    {
+        ret = xhci_check_controller(ctrl, TRUE);
+    }
+#endif
+    return ret;
 }
 
 /**
@@ -524,6 +780,16 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 		return -ENODEV;
 	}
 
+    s32 result;
+#ifdef XHCI_PC_EARLY_HANDOFF
+    /* Pool creation and page-size discovery followed the reset. */
+    result = xhci_check_controller(ctrl, TRUE);
+    if (result)
+    {
+        return result;
+    }
+#endif
+
 	/*
 	 * Program the Number of Device Slots Enabled field in the CONFIG
 	 * register with the max value of slots the HC can handle.
@@ -533,9 +799,11 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	val |= (val2 & ~HCS_SLOTS_MASK);
 	mmio_write32(val, &hcor->or_config);
 
-	/* initializing xhci data structures */
-	if (xhci_mem_init(ctrl, hccr, hcor) < 0)
-		return -ENOMEM;
+    result = xhci_mem_init(ctrl, hccr, hcor);
+    if (result < 0)
+    {
+        return result;
+    }
 
 	/* The root-hub udev is anchored by the emulation object only (it has no
 	 * hardware slot and never appears in the slot map). */
@@ -544,11 +812,11 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	if (!ctrl->root_hub)
 		return -ENOMEM;
 
-	if (xhci_start(hcor))
-	{
-		xhci_reset(hcor);
-		return -ENODEV;
-	}
+    if (xhci_start(ctrl))
+    {
+        xhci_reset(ctrl);
+        return -ENODEV;
+    }
 
 	/* Zero'ing IRQ control register and IRQ pending register */
 	mmio_write32(IRQ_INTERVAL & ER_IRQ_INTERVAL_MASK, &ctrl->ir_set->irq_control);
@@ -581,18 +849,24 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	return 0;
 }
 
-static void xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
+static BOOL xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
 {
-	xhci_reset(ctrl->hcor);
+    const BOOL reset_ok = xhci_reset(ctrl) == 0;
 
-	KprintfT("// Disabling event ring interrupts\n");
-	u32 temp = mmio_read32(&ctrl->hcor->or_usbsts);
-	mmio_write32(temp & ~STS_EINT, &ctrl->hcor->or_usbsts);
-	temp = mmio_read32(&ctrl->ir_set->irq_pending);
-	mmio_write32(ER_IRQ_DISABLE(temp), &ctrl->ir_set->irq_pending);
+#ifdef XHCI_PC_EARLY_HANDOFF
+    if (!ctrl->dma_pcie || reset_ok)
+#endif
+    {
+        KprintfT("// Disabling event ring interrupts\n");
+        u32 temp = mmio_read32(&ctrl->hcor->or_usbsts);
+        mmio_write32(temp & ~STS_EINT, &ctrl->hcor->or_usbsts);
+        temp = mmio_read32(&ctrl->ir_set->irq_pending);
+        mmio_write32(ER_IRQ_DISABLE(temp), &ctrl->ir_set->irq_pending);
+    }
 
 	xhci_roothub_destroy(ctrl->root_hub);
 	ctrl->root_hub = NULL;
+    return reset_ok;
 }
 
 /* The uniform slab caches (fixed compile-time size/capacity, DMA_ALIGN_MIN
@@ -632,9 +906,20 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	/* ctrl arrives MEMF_CLEAR, so the slot arrays start zeroed. */
 	ctrl->perf = (struct perf){"xhci", xhci_perf_names, ctrl->perfSlots, XP_SLOT_COUNT};
+	ctrl->rtReqHist = (struct perf_hist){"xhci", "rt_out_req_us", xhci_rt_req_hist_bounds,
+										 ctrl->rtReqHistBuckets, XHCI_RT_REQ_HIST_BOUNDS};
+	ctrl->prof_countdown = XHCI_PROF_SAMPLE_STRIDE;
 	lock_prof_init(&ctrl->lockProf, "xhci");
 
-	s32 ret = xhci_reset(hcor);
+    ctrl->hccr = hccr;
+    ctrl->hcor = hcor;
+    s32 ret = xhci_reset(ctrl);
+#ifdef XHCI_PC_EARLY_HANDOFF
+    if (ret && ctrl->dma_pcie)
+    {
+        xhci_finish_stop(ctrl, FALSE);
+    }
+#endif
 	if (ret)
 		goto err;
 
@@ -669,8 +954,6 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	_NewMinList(&ctrl->pending_commands);
 
-	ctrl->hccr = hccr;
-	ctrl->hcor = hcor;
 	/* Cached once: the context accessors consult this on every slot/ep access */
 	ctrl->ctx_size = (u16)CTX_SIZE(mmio_read32(&hccr->cr_hccparams1));
 	ret = xhci_lowlevel_init(ctrl);
@@ -680,6 +963,16 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 	return 0;
 
 err_pool:
+    if (ctrl->pci_buffers)
+    {
+        /* Even a partial initialization may have published DMA addresses. */
+#ifdef XHCI_PC_EARLY_HANDOFF
+        xhci_dma_shutdown(ctrl, xhci_finish_stop(ctrl, xhci_reset(ctrl) == 0));
+#else
+        xhci_dma_shutdown(ctrl, xhci_reset(ctrl) == 0);
+#endif
+    }
+
 	dma_pool_delete(ctrl->dmaPool);
 	ctrl->dmaPool = NULL;
 	if (ctrl->metaPool)
@@ -696,8 +989,21 @@ err:
 void xhci_deregister(struct xhci_ctrl *ctrl)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
-	xhci_lowlevel_stop(ctrl);
-	xhci_cleanup(ctrl);
+    const BOOL reset_ok = xhci_lowlevel_stop(ctrl);
+    if (ctrl->dma_pcie)
+    {
+        /* Reclaim all controller objects together, including held slots.
+         * Their CPU-only bookkeeping belongs to metaPool below. */
+#ifdef XHCI_PC_EARLY_HANDOFF
+        xhci_dma_shutdown(ctrl, xhci_finish_stop(ctrl, reset_ok));
+#else
+        xhci_dma_shutdown(ctrl, reset_ok);
+#endif
+    }
+    else
+    {
+        xhci_cleanup(ctrl);
+    }
 
 	slab_cache_destroy(&ctrl->seg_slab);
 	for (u32 i = sizeof(xhci_slab_specs) / sizeof(xhci_slab_specs[0]); i-- > 0;)
