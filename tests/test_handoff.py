@@ -16,8 +16,10 @@ u8 mmio_read8(const volatile void *p);
 void mmio_write32(u32 v, volatile void *p);
 void mmio_write8(u8 v, volatile void *p);
 ''')
-    (work / "timing.h").write_text('''#include <types.h>
-u32 get_time(void);
+    (work / "xhci").mkdir()
+    (work / "xhci" / "xhci-clock.h").write_text('''#include <types.h>
+struct Device;
+u32 xhci_clock_us(struct Device *timerBase);
 static inline int time_deadline_passed(u32 now, u32 deadline) { return (s32)(deadline - now) < 0; }
 ''')
     (work / "test.c").write_text(r'''
@@ -26,6 +28,7 @@ static inline int time_deadline_passed(u32 now, u32 deadline) { return (s32)(dea
 #include <string.h>
 #include <xhci/xhci-handoff.h>
 #include <errors.h>
+#define CLOCK ((struct Device *)16) /* only handed on */
 static u8 memory[256];
 static u32 now, last_control;
 static unsigned writes, polls, release_after;
@@ -60,7 +63,7 @@ void mmio_write32(u32 v, volatile void *p) {
     assert(!(memory[66] & 1) && (memory[67] & 1));
     last_control = v; ++writes;
 }
-u32 get_time(void) { now += 100000; return now; }
+u32 xhci_clock_us(struct Device *timerBase) { assert(timerBase == CLOCK); now += 100000; return now; }
 static void reset(void) {
     memset(memory, 0, sizeof(memory));
     now = writes = polls = requested = gone = last_control = 0;
@@ -70,29 +73,29 @@ static void reset(void) {
     put(68, 0xe00fffff); /* All defined SMI enables, RW1C, RO shadows and RsvdP. */
 }
 int main(void) {
-    reset(); assert(!xhci_bios_handoff(memory, sizeof(memory)));
+    reset(); assert(!xhci_bios_handoff(memory, sizeof(memory), CLOCK));
     assert(writes == 2 && polls == 3 && memory[67] == 0xa5);
     assert(last_control == 0xe00e1feeU); /* Preserve reserved/status; all enables clear. */
     /* Repeat with OS ownership already held. */
-    writes = polls = 0; assert(!xhci_bios_handoff(memory, sizeof(memory))); assert(writes == 2);
+    writes = polls = 0; assert(!xhci_bios_handoff(memory, sizeof(memory), CLOCK)); assert(writes == 2);
     /* Firmware idle still requires OS semaphore assertion. */
-    reset(); memory[66] = 0; assert(!xhci_bios_handoff(memory, sizeof(memory))); assert(requested);
-    reset(); release_after = 100; assert(xhci_bios_handoff(memory, sizeof(memory)) == -ETIMEDOUT);
+    reset(); memory[66] = 0; assert(!xhci_bios_handoff(memory, sizeof(memory), CLOCK)); assert(requested);
+    reset(); release_after = 100; assert(xhci_bios_handoff(memory, sizeof(memory), CLOCK) == -ETIMEDOUT);
     assert(writes == 1 && (memory[66] & 1));
     reset(); now = UINT32_MAX - 500000; release_after = 100;
-    assert(xhci_bios_handoff(memory, sizeof(memory)) == -ETIMEDOUT && writes == 1);
-    reset(); gone = 1; assert(xhci_bios_handoff(memory, sizeof(memory)) == -ENODEV && writes == 1);
-    reset(); put(16, UINT32_MAX); assert(xhci_bios_handoff(memory, sizeof(memory)) == -ENODEV && !writes);
-    reset(); put(16, 0); assert(!xhci_bios_handoff(memory, sizeof(memory)) && !writes);
-    reset(); put(64, 2); assert(!xhci_bios_handoff(memory, sizeof(memory)) && !writes);
+    assert(xhci_bios_handoff(memory, sizeof(memory), CLOCK) == -ETIMEDOUT && writes == 1);
+    reset(); gone = 1; assert(xhci_bios_handoff(memory, sizeof(memory), CLOCK) == -ENODEV && writes == 1);
+    reset(); put(16, UINT32_MAX); assert(xhci_bios_handoff(memory, sizeof(memory), CLOCK) == -ENODEV && !writes);
+    reset(); put(16, 0); assert(!xhci_bios_handoff(memory, sizeof(memory), CLOCK) && !writes);
+    reset(); put(64, 2); assert(!xhci_bios_handoff(memory, sizeof(memory), CLOCK) && !writes);
     reset(); put(16, 8U << 16); put(32, 0x802);
-    assert(!xhci_bios_handoff(memory, sizeof(memory)) && writes == 2);
-    reset(); put(16, 1U << 16); assert(xhci_bios_handoff(memory, sizeof(memory)) == -EINVAL && !writes);
-    reset(); put(16, 64U << 16); assert(xhci_bios_handoff(memory, sizeof(memory)) == -EINVAL && !writes);
-    reset(); assert(xhci_bios_handoff(memory, 68) == -EINVAL && !writes);
-    reset(); put(64, 0xff02); assert(xhci_bios_handoff(memory, sizeof(memory)) == -EINVAL && !writes);
-    reset(); assert(xhci_bios_handoff(memory, 19) == -EINVAL && !writes);
-    assert(xhci_bios_handoff(NULL, 256) == -EINVAL);
+    assert(!xhci_bios_handoff(memory, sizeof(memory), CLOCK) && writes == 2);
+    reset(); put(16, 1U << 16); assert(xhci_bios_handoff(memory, sizeof(memory), CLOCK) == -EINVAL && !writes);
+    reset(); put(16, 64U << 16); assert(xhci_bios_handoff(memory, sizeof(memory), CLOCK) == -EINVAL && !writes);
+    reset(); assert(xhci_bios_handoff(memory, 68, CLOCK) == -EINVAL && !writes);
+    reset(); put(64, 0xff02); assert(xhci_bios_handoff(memory, sizeof(memory), CLOCK) == -EINVAL && !writes);
+    reset(); assert(xhci_bios_handoff(memory, 19, CLOCK) == -EINVAL && !writes);
+    assert(xhci_bios_handoff(NULL, 256, CLOCK) == -EINVAL);
     puts("xHCI firmware handoff tests passed");
 }
 ''')

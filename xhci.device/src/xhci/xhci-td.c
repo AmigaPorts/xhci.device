@@ -129,7 +129,7 @@ BOOL xhci_td_is_empty(TransferDescriptorList *td_list)
 /**
  * xhci_td_any_expired() - Whether any TD on a list is past its NAK deadline.
  * @td_list: the ring's TD list.
- * @now: get_time() of the caller's tick.
+ * @now: xhci_clock_us() of the caller's tick.
  *
  * Return: TRUE at the first expired TD found.
  */

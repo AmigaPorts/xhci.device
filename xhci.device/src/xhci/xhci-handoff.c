@@ -4,14 +4,14 @@
 #include <xhci/xhci-handoff.h>
 #include <errors.h>
 #include <iomem.h>
-#include <timing.h>
+#include <xhci/xhci-clock.h>
 
 #define XHCI_LEGACY_SUPPORT 1U
 #define XHCI_BIOS_OWNED (1U << 16)
 #define XHCI_OS_OWNED (1U << 24)
 #define XHCI_HANDOFF_TIMEOUT_US 1000000U
 
-s32 xhci_bios_handoff(volatile u8 *base, u32 size)
+s32 xhci_bios_handoff(volatile u8 *base, u32 size, struct Device *timerBase)
 {
 	if (!base || size < 20 || size - 1 > (uintptr_t)-1 - (uintptr_t)base)
 		return -EINVAL;
@@ -35,7 +35,7 @@ s32 xhci_bios_handoff(volatile u8 *base, u32 size)
 			 * change concurrently. Assert our semaphore even if BIOS is idle. */
 			u8 owned = mmio_read8(base + offset + 3);
 			mmio_write8((u8)(owned | 1U), base + offset + 3);
-			u32 deadline = get_time() + XHCI_HANDOFF_TIMEOUT_US;
+			u32 deadline = xhci_clock_us(timerBase) + XHCI_HANDOFF_TIMEOUT_US;
 			for (;;)
 			{
 				value = mmio_read32(base + offset);
@@ -43,7 +43,7 @@ s32 xhci_bios_handoff(volatile u8 *base, u32 size)
 					return -ENODEV;
 				if ((value & (XHCI_BIOS_OWNED | XHCI_OS_OWNED)) == XHCI_OS_OWNED)
 					break;
-				if (time_deadline_passed(get_time(), deadline))
+				if (time_deadline_passed(xhci_clock_us(timerBase), deadline))
 					return -ETIMEDOUT;
 			}
 			/* USBLEGCTLSTS: disable the five SMI enables, preserve RsvdP,

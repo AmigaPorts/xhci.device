@@ -32,7 +32,7 @@ TransferDescriptorList* xhci_td_create_list(struct xhci_ctrl *ctrl, struct ep_co
 void xhci_td_destroy_list(TransferDescriptorList *td_list, s8 error_code);
 
 BOOL xhci_td_is_empty(TransferDescriptorList *td_list);
-/* is any TD on the list past its NAK deadline at now (get_time())? */
+/* is any TD on the list past its NAK deadline at now (xhci_clock_us())? */
 BOOL xhci_td_any_expired(TransferDescriptorList *td_list, u32 now);
 /* the on-ring direct transfer with this cookie, or NULL */
 struct xhci_xfer *xhci_td_find_cookie_request(TransferDescriptorList *td_list, APTR cookie);

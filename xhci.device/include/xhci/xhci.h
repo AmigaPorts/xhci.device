@@ -140,6 +140,7 @@ enum XhciProfSlot
 struct xhci_ctrl
 {
 	struct ExecBase *sysBase; /* cached: $4 is an Amiga-bus read on PiStorm */
+	struct Device *timerBase; /* for xhci_clock_us(); NULL = the Pi's system timer */
 	struct xhci_hccr *hccr; /* R/O registers, not need for volatile */
 	struct xhci_hcor *hcor;
 	struct xhci_doorbell_array *dba;
